@@ -368,6 +368,22 @@ for (const PROTO of [1, 2]) {
             check('phone abort cancels the desktop request', await waitFor(() => lastSlowClosed));
         }
         {
+            const box = `${relay.origin}/pair/${randomBytes(32).toString('hex')}`;
+            const post = (slot, body) => fetch(`${box}/${slot}`, { method: 'POST', body });
+            check('pairing: nothing before hello', (await fetch(`${box}/hello`)).status === 404 && (await post('offer', 'o')).status === 404);
+            check('pairing: hello opens the mailbox', (await post('hello', new Uint8Array([1, 2, 3]))).status === 201);
+            const hello = await fetch(`${box}/hello`);
+            check('pairing: hello reads back', hello.status === 200 && Buffer.from(await hello.arrayBuffer()).equals(Buffer.from([1, 2, 3])));
+            check('pairing: offer is written once', (await post('offer', 'o')).status === 201 && (await post('offer', 'x')).status === 409);
+            check('pairing: offer reads back', (await (await fetch(`${box}/offer`)).text()) === 'o');
+            check('pairing: unknown slot → 404', (await post('other', 'x')).status === 404);
+            check('pairing: slot over 64 KiB → 413', (await post('reply', new Uint8Array(64 * 1024 + 1))).status === 413);
+            check('pairing: reply still writable', (await post('reply', 'r')).status === 201);
+            check('pairing: bad mailbox id → 404', (await fetch(`${relay.origin}/pair/zz/hello`)).status === 404);
+            const health = await (await fetch(`${relay.origin}/healthz`)).json();
+            check('pairing: /healthz advertises it', health.features?.includes('pair'), JSON.stringify(health));
+        }
+        {
             const res = await fetch(`${relay.origin}/c/${'x'.repeat(43)}/api/health`);
             check('unknown code → 502', res.status === 502, `status=${res.status}`);
             const res2 = await fetch(`${relay.origin}/nope`);
@@ -483,6 +499,13 @@ if (!EXTERNAL) {
         const ice = body?.iceServers?.[0];
         const expected = ice && createHmac('sha1', TURN_SECRET).update(ice.username).digest('base64');
         check('/turn mints coturn credentials', res.status === 200 && ice.urls.length === 2 && ice.credential === expected, JSON.stringify(body));
+
+        const box = `${relay.origin}/pair/${randomBytes(32).toString('hex')}`;
+        const auth = { authorization: `Bearer ${KEY}` };
+        check('pairing hello without the key → 401', (await fetch(`${box}/hello`, { method: 'POST', body: 'h' })).status === 401);
+        check('pairing hello with the key → 201', (await fetch(`${box}/hello`, { method: 'POST', body: 'h', headers: auth })).status === 201);
+        check('pairing offer needs no key', (await fetch(`${box}/offer`, { method: 'POST', body: 'o' })).status === 201);
+        check('pairing reply without the key → 401', (await fetch(`${box}/reply`, { method: 'POST', body: 'r' })).status === 401);
     } catch (e) {
         check('suite: registration key', false, e.stack);
         if (relay.log) console.log(relay.log());
