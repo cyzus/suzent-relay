@@ -28,6 +28,9 @@ import {
     BIN,
     BODY_SLICE,
     BODY_WINDOW,
+    PAIR_MAX_SLOT,
+    PAIR_SLOTS,
+    PairStore,
     VERSION,
     WEBHOOK_MAX_BODY,
     WEBHOOK_SPOOL_LIMIT,
@@ -39,7 +42,9 @@ import {
     isTokenHash,
     isWebhookRequest,
     negotiateProtocol,
+    pairSlotNeedsKey,
     parseClientPath,
+    parsePairPath,
     sanitizeCloseCode,
     turnCredentials,
 } from './shared.mjs';
@@ -370,6 +375,45 @@ class Upload {
     }
 }
 
+const pairStore = new PairStore();
+
+/** `/pair/<id>/<slot>`: pairing mailboxes (see shared.mjs). */
+function handlePair(req, res, id, slot) {
+    if (!PAIR_SLOTS.includes(slot)) return respondJson(res, 404, { error: 'Not found' });
+    if (req.method === 'GET') {
+        const bytes = pairStore.get(id, slot);
+        if (!bytes) return respondJson(res, 404, { error: 'Not there yet' });
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
+        res.end(bytes);
+        return;
+    }
+    if (req.method !== 'POST') return respondJson(res, 405, { error: 'Method not allowed' });
+    if (Number(req.headers['content-length'] || 0) > PAIR_MAX_SLOT) {
+        respondJson(res, 413, { error: 'Too large' });
+        dropAfterReply(req, res);
+        return;
+    }
+    (async () => {
+        if (pairSlotNeedsKey(slot)) {
+            const auth = await authorize(env, bearerOf(req.headers.authorization));
+            if (!auth.ok) return respondJson(res, 401, { error: auth.message });
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+            size += chunk.length;
+            if (size > PAIR_MAX_SLOT) {
+                respondJson(res, 413, { error: 'Too large' });
+                dropAfterReply(req, res);
+                return;
+            }
+            chunks.push(chunk);
+        }
+        const status = pairStore.put(id, slot, Buffer.concat(chunks));
+        respondJson(res, status, status === 201 ? { ok: true } : { error: { 404: 'No such pairing', 409: 'Already written', 503: 'Too many pairings' }[status] });
+    })().catch(() => respondJson(res, 500, { error: 'Pairing failed' }));
+}
+
 function respondJson(res, status, obj, extraHeaders = {}) {
     if (res.headersSent) {
         res.destroy();
@@ -403,7 +447,7 @@ const server = createServer((req, res) => {
 
     if (pathname === '/healthz') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, edition: 'node', version: VERSION, protocol: RELAY_PROTOCOL, agents: agents.size }));
+        res.end(JSON.stringify({ ok: true, edition: 'node', version: VERSION, protocol: RELAY_PROTOCOL, features: ['pair'], agents: agents.size }));
         return;
     }
 
@@ -425,6 +469,12 @@ const server = createServer((req, res) => {
             if (!creds) return respondJson(res, 404, { error: 'TURN not configured on this relay' });
             respondJson(res, 200, creds);
         })().catch(() => respondJson(res, 500, { error: 'TURN credentials failed' }));
+        return;
+    }
+
+    const pair = parsePairPath(pathname);
+    if (pair) {
+        handlePair(req, res, pair.id, pair.slot);
         return;
     }
 

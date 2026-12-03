@@ -19,7 +19,10 @@ import {
     BIN,
     BODY_SLICE,
     BODY_WINDOW,
+    PAIR_MAX_SLOT,
+    PAIR_SLOTS,
     PROTOCOL,
+    PairStore,
     VERSION,
     WEBHOOK_MAX_BODY,
     WEBHOOK_SPOOL_LIMIT,
@@ -33,7 +36,9 @@ import {
     isTokenHash,
     isWebhookRequest,
     negotiateProtocol,
+    pairSlotNeedsKey,
     parseClientPath,
+    parsePairPath,
     sanitizeCloseCode,
     sha256hex,
     turnCredentials,
@@ -88,7 +93,7 @@ export default {
         const url = new URL(request.url);
 
         if (url.pathname === '/healthz') {
-            return json(200, { ok: true, edition: 'cloudflare', version: VERSION, protocol: relayProtocol(env) });
+            return json(200, { ok: true, edition: 'cloudflare', version: VERSION, protocol: relayProtocol(env), features: ['pair'] });
         }
 
         if (url.pathname === '/') {
@@ -119,6 +124,9 @@ export default {
             fwd.headers.set('x-alma-tunnel-role', 'agent');
             return tunnelFor(env, th).fetch(fwd);
         }
+
+        const pair = parsePairPath(url.pathname);
+        if (pair) return pairRequest(request, env, pair);
 
         const parsed = parseClientPath(url.pathname);
         if (!parsed) return json(404, { error: 'Not found' });
@@ -152,6 +160,29 @@ export default {
         return legacy.fetch(clientRequest(target, init));
     },
 };
+
+/**
+ * `/pair/<id>/<slot>`: pairing mailboxes (see ../shared.mjs). Each mailbox is
+ * its own Durable Object, held in memory only: the two devices poll it until
+ * they are done, which keeps it awake for its two minutes.
+ */
+async function pairRequest(request, env, { id, slot }) {
+    if (!PAIR_SLOTS.includes(slot)) return json(404, { error: 'Not found' });
+    if (request.method !== 'GET' && request.method !== 'POST') return json(405, { error: 'Method not allowed' });
+    let body = null;
+    if (request.method === 'POST') {
+        if (Number(request.headers.get('content-length') || 0) > PAIR_MAX_SLOT) return json(413, { error: 'Too large' });
+        if (pairSlotNeedsKey(slot)) {
+            const auth = await authorize(env, bearerOf(request.headers.get('authorization')));
+            if (!auth.ok) return json(401, { error: auth.message });
+        }
+        body = await request.arrayBuffer();
+        if (body.byteLength > PAIR_MAX_SLOT) return json(413, { error: 'Too large' });
+    }
+    const fwd = new Request(`https://tunnel/pair/${id}/${slot}`, { method: request.method, body });
+    fwd.headers.set('x-alma-tunnel-role', 'pair');
+    return env.TUNNEL.get(env.TUNNEL.idFromName(`pair:${id}`)).fetch(fwd);
+}
 
 function clientRequest(target, init) {
     const fwd = new Request(target, init);
@@ -301,6 +332,7 @@ export class TunnelDO extends DurableObject {
         const role = request.headers.get('x-alma-tunnel-role');
         if (role === 'agent') return this.acceptAgent();
         if (role === 'probe') return this.agentSocket() ? new Response(null, { status: 204 }) : offline();
+        if (role === 'pair') return this.pairSlot(request);
         if (role === 'client') {
             if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
                 return this.acceptClientSocket(request);
@@ -308,6 +340,18 @@ export class TunnelDO extends DurableObject {
             return this.tunnelHttp(request);
         }
         return json(400, { error: 'Bad tunnel request' });
+    }
+
+    async pairSlot(request) {
+        const { id, slot } = parsePairPath(new URL(request.url).pathname);
+        this.pairs ??= new PairStore({ maxBoxes: 1 });
+        if (request.method === 'GET') {
+            const bytes = this.pairs.get(id, slot);
+            if (!bytes) return json(404, { error: 'Not there yet' });
+            return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' } });
+        }
+        const status = this.pairs.put(id, slot, new Uint8Array(await request.arrayBuffer()));
+        return json(status, status === 201 ? { ok: true } : { error: { 404: 'No such pairing', 409: 'Already written', 503: 'Too many pairings' }[status] });
     }
 
     acceptAgent() {

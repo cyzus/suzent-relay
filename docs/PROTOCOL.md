@@ -112,6 +112,27 @@ paces them to the desktop.
 | `GET /agent` (WebSocket) | Desktop agents register here |
 | `ANY /c/<token>/…` | Tunneled HTTP / WebSocket traffic to one desktop |
 | `POST /turn` | Short-lived TURN credentials (`Authorization: Bearer <key or relay token>` when the relay is gated); `404` if TURN is not configured |
+| `GET/POST /pair/<id>/<slot>` | Pairing mailbox for adding a device to a Suzent identity (below) |
+
+## Pairing mailboxes
+
+When a new device joins a Suzent identity from another network, the two
+devices meet in a mailbox here. `<id>` is 64 lower-case hex characters that
+both devices derive from the four-word pairing code; the relay never sees the
+code. Each mailbox has three slots, `hello`, `offer` and `reply`, each written
+once with `POST` and read with `GET` (`404` until written). Their contents are
+sealed by the devices, so the relay only holds ciphertext.
+
+- `hello` opens the mailbox. `hello` and `reply` come from the device that is
+  adding the new one and need `Authorization: Bearer <key or relay token>`
+  when the relay is gated (`401` otherwise).
+- `offer` comes from the new device and needs no key, only an open mailbox
+  (`404` without one).
+- A second write to a slot gets `409`; a body over 64 KiB gets `413`.
+- A mailbox lasts 120 s. The Node edition keeps at most 1024 at once (`503`);
+  the Cloudflare edition keeps each in its own Durable Object, in memory.
+
+`/healthz` lists `"pair"` in `features` on relays that have mailboxes.
 
 ## Limits
 

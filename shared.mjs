@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.4.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -201,4 +201,61 @@ export const WEBHOOK_SPOOL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export function isWebhookRequest(method, pathname) {
     const p = String(pathname || '').split('?')[0];
     return method === 'POST' && (p === '/hooks' || p.startsWith('/hooks/'));
+}
+
+// ---------------------------------------------------------------------------
+// Pairing mailboxes: how a new device joins your identity from another
+// network. Suzent's `/pair/<id>/<slot>` (enoxian's `enox link`, version 1).
+// Each mailbox has three write-once slots; everything in them is sealed by
+// the two devices, so the relay only ever holds ciphertext. The adding device
+// writes `hello` and `reply`, which need the relay key when the relay is
+// gated; the joining device writes `offer`, which needs only an existing
+// mailbox. A mailbox lasts two minutes.
+// ---------------------------------------------------------------------------
+export const PAIR_SLOTS = ['hello', 'offer', 'reply'];
+export const PAIR_MAX_SLOT = 64 * 1024;
+export const PAIR_TTL_MS = 120_000;
+export const PAIR_MAX_BOXES = 1024;
+const PAIR_PATH = /^\/pair\/([a-f0-9]{64})\/([a-z]+)$/;
+
+/** `/pair/<id>/<slot>` -> {id, slot} (slot may be unknown) or null. */
+export function parsePairPath(pathname) {
+    const m = PAIR_PATH.exec(pathname || '');
+    return m ? { id: m[1], slot: m[2] } : null;
+}
+
+export const pairSlotNeedsKey = slot => slot !== 'offer';
+
+export class PairStore {
+    constructor({ ttlMs = PAIR_TTL_MS, maxBoxes = PAIR_MAX_BOXES, now = () => Date.now() } = {}) {
+        this.ttlMs = ttlMs;
+        this.maxBoxes = maxBoxes;
+        this.now = now;
+        this.boxes = new Map(); // id -> {expires, slots: Map<slot, Uint8Array>}
+    }
+
+    sweep() {
+        const now = this.now();
+        for (const [id, box] of this.boxes) if (box.expires <= now) this.boxes.delete(id);
+    }
+
+    get(id, slot) {
+        this.sweep();
+        return this.boxes.get(id)?.slots.get(slot) ?? null;
+    }
+
+    /** Returns the HTTP status for the write. */
+    put(id, slot, bytes) {
+        this.sweep();
+        let box = this.boxes.get(id);
+        if (slot === 'hello' && !box) {
+            if (this.boxes.size >= this.maxBoxes) return 503;
+            box = { expires: this.now() + this.ttlMs, slots: new Map() };
+            this.boxes.set(id, box);
+        }
+        if (!box || !box.slots.has('hello') && slot !== 'hello') return 404;
+        if (box.slots.has(slot)) return 409;
+        box.slots.set(slot, bytes);
+        return 201;
+    }
 }
