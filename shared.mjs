@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -259,3 +259,112 @@ export class PairStore {
         return 201;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Roster boxes: how your devices keep their shared device list in step when
+// they never share a network. Suzent's `/roster/<id>` holds one sealed blob
+// per identity, overwritten by whichever device changed it last; the id and
+// the key that seals it come from a secret only the identity's devices know,
+// so the relay sees an opaque id and ciphertext. Reading and writing need the
+// relay key (or a relay token). A box nobody touched for 90 days is dropped,
+// and a dropped or lost box is simply written again by the next device.
+// ---------------------------------------------------------------------------
+export const ROSTER_MAX_BYTES = 64 * 1024;
+export const ROSTER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+// A relay shared by key: every box counts against one total.
+export const ROSTER_MAX_BOXES = 10_000;
+// A relay with per-user tokens: each user gets a few boxes.
+export const ROSTER_MAX_PER_USER = 4;
+export const ROSTER_WRITES_PER_WINDOW = 60;
+export const ROSTER_WINDOW_MS = 10 * 60 * 1000;
+const ROSTER_PATH = /^\/roster\/([a-f0-9]{64})$/;
+
+/** `/roster/<id>` -> id, or null. */
+export function parseRosterPath(pathname) {
+    const m = ROSTER_PATH.exec(pathname || '');
+    return m ? m[1] : null;
+}
+
+/** Boxes kept in memory: the Node relay (lost on restart, then rewritten). */
+export class MemoryRosterStorage {
+    constructor() {
+        this.rows = new Map(); // id -> {bytes, subject, touched}
+    }
+    get(id) {
+        return this.rows.get(id) ?? null;
+    }
+    set(id, row) {
+        this.rows.set(id, row);
+    }
+    touch(id, touched) {
+        const row = this.rows.get(id);
+        if (row) row.touched = touched;
+    }
+    count(subject) {
+        if (subject === undefined) return this.rows.size;
+        let n = 0;
+        for (const row of this.rows.values()) if (row.subject === subject) n++;
+        return n;
+    }
+    expire(before) {
+        for (const [id, row] of this.rows) if (row.touched <= before) this.rows.delete(id);
+    }
+}
+
+export class RosterBoxes {
+    constructor(
+        storage = new MemoryRosterStorage(),
+        {
+            ttlMs = ROSTER_TTL_MS,
+            maxBoxes = ROSTER_MAX_BOXES,
+            maxPerUser = ROSTER_MAX_PER_USER,
+            writes = ROSTER_WRITES_PER_WINDOW,
+            windowMs = ROSTER_WINDOW_MS,
+            now = () => Date.now(),
+        } = {}
+    ) {
+        Object.assign(this, { storage, ttlMs, maxBoxes, maxPerUser, writes, windowMs, now });
+        this.windows = new Map(); // client ip -> {start, count}
+    }
+
+    sweep() {
+        this.storage.expire(this.now() - this.ttlMs);
+    }
+
+    /** The box's bytes, or null. A token user sees only their own boxes. */
+    get(id, subject = null) {
+        this.sweep();
+        const row = this.storage.get(id);
+        if (!row || row.subject !== subject) return null;
+        this.storage.touch(id, this.now());
+        return row.bytes;
+    }
+
+    /** Returns the HTTP status for the write. */
+    put(id, bytes, { subject = null, ip = '' } = {}) {
+        this.sweep();
+        if (!this.allow(ip)) return 429;
+        const row = this.storage.get(id);
+        if (row && row.subject !== subject) return 403;
+        if (!row) {
+            const full = subject === null ? this.storage.count() >= this.maxBoxes : this.storage.count(subject) >= this.maxPerUser;
+            if (full) return 507;
+        }
+        this.storage.set(id, { bytes, subject, touched: this.now() });
+        return row ? 200 : 201;
+    }
+
+    allow(ip) {
+        const now = this.now();
+        for (const [key, w] of this.windows) if (now - w.start >= this.windowMs) this.windows.delete(key);
+        const w = this.windows.get(ip) ?? { start: now, count: 0 };
+        this.windows.set(ip, w);
+        return ++w.count <= this.writes;
+    }
+}
+
+export const ROSTER_ERRORS = {
+    403: 'That box belongs to someone else',
+    429: 'Too many writes; try again later',
+    507: 'This relay has no room for another box',
+};

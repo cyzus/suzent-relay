@@ -43,6 +43,10 @@ import {
     isWebhookRequest,
     negotiateProtocol,
     pairSlotNeedsKey,
+    parseRosterPath,
+    RosterBoxes,
+    ROSTER_ERRORS,
+    ROSTER_MAX_BYTES,
     parseClientPath,
     parsePairPath,
     sanitizeCloseCode,
@@ -414,6 +418,43 @@ function handlePair(req, res, id, slot) {
     })().catch(() => respondJson(res, 500, { error: 'Pairing failed' }));
 }
 
+const rosterBoxes = new RosterBoxes();
+setInterval(() => rosterBoxes.sweep(), 60 * 60 * 1000).unref();
+
+/** `/roster/<id>`: one sealed device list per identity (see shared.mjs). */
+function handleRoster(req, res, id) {
+    if (req.method !== 'GET' && req.method !== 'PUT') return respondJson(res, 405, { error: 'Method not allowed' });
+    if (req.method === 'PUT' && Number(req.headers['content-length'] || 0) > ROSTER_MAX_BYTES) {
+        respondJson(res, 413, { error: 'Too large' });
+        dropAfterReply(req, res);
+        return;
+    }
+    (async () => {
+        const auth = await authorize(env, bearerOf(req.headers.authorization));
+        if (!auth.ok) return respondJson(res, 401, { error: auth.message });
+        if (req.method === 'GET') {
+            const bytes = rosterBoxes.get(id, auth.subject);
+            if (!bytes) return respondJson(res, 404, { error: 'No such box' });
+            res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
+            res.end(bytes);
+            return;
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+            size += chunk.length;
+            if (size > ROSTER_MAX_BYTES) {
+                respondJson(res, 413, { error: 'Too large' });
+                dropAfterReply(req, res);
+                return;
+            }
+            chunks.push(chunk);
+        }
+        const status = rosterBoxes.put(id, Buffer.concat(chunks), { subject: auth.subject, ip: req.socket.remoteAddress || '' });
+        respondJson(res, status, status < 300 ? { ok: true } : { error: ROSTER_ERRORS[status] });
+    })().catch(() => respondJson(res, 500, { error: 'Roster box failed' }));
+}
+
 function respondJson(res, status, obj, extraHeaders = {}) {
     if (res.headersSent) {
         res.destroy();
@@ -447,7 +488,7 @@ const server = createServer((req, res) => {
 
     if (pathname === '/healthz') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, edition: 'node', version: VERSION, protocol: RELAY_PROTOCOL, features: ['pair'], agents: agents.size }));
+        res.end(JSON.stringify({ ok: true, edition: 'node', version: VERSION, protocol: RELAY_PROTOCOL, features: ['pair', 'roster'], agents: agents.size }));
         return;
     }
 
@@ -475,6 +516,12 @@ const server = createServer((req, res) => {
     const pair = parsePairPath(pathname);
     if (pair) {
         handlePair(req, res, pair.id, pair.slot);
+        return;
+    }
+
+    const rosterId = parseRosterPath(pathname);
+    if (rosterId) {
+        handleRoster(req, res, rosterId);
         return;
     }
 

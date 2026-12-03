@@ -384,6 +384,18 @@ for (const PROTO of [1, 2]) {
             check('pairing: /healthz advertises it', health.features?.includes('pair'), JSON.stringify(health));
         }
         {
+            const box = `${relay.origin}/roster/${randomBytes(32).toString('hex')}`;
+            check('roster: empty box → 404', (await fetch(box)).status === 404);
+            check('roster: first write → 201', (await fetch(box, { method: 'PUT', body: 'v1' })).status === 201);
+            check('roster: overwrite → 200', (await fetch(box, { method: 'PUT', body: 'v2' })).status === 200);
+            check('roster: reads the latest', (await (await fetch(box)).text()) === 'v2');
+            check('roster: over 64 KiB → 413', (await fetch(box, { method: 'PUT', body: new Uint8Array(64 * 1024 + 1) })).status === 413);
+            check('roster: POST → 405', (await fetch(box, { method: 'POST', body: 'x' })).status === 405);
+            check('roster: bad id → 404', (await fetch(`${relay.origin}/roster/zz`)).status === 404);
+            const health = await (await fetch(`${relay.origin}/healthz`)).json();
+            check('roster: /healthz advertises it', health.features?.includes('roster'), JSON.stringify(health));
+        }
+        {
             const res = await fetch(`${relay.origin}/c/${'x'.repeat(43)}/api/health`);
             check('unknown code → 502', res.status === 502, `status=${res.status}`);
             const res2 = await fetch(`${relay.origin}/nope`);
@@ -506,6 +518,11 @@ if (!EXTERNAL) {
         check('pairing hello with the key → 201', (await fetch(`${box}/hello`, { method: 'POST', body: 'h', headers: auth })).status === 201);
         check('pairing offer needs no key', (await fetch(`${box}/offer`, { method: 'POST', body: 'o' })).status === 201);
         check('pairing reply without the key → 401', (await fetch(`${box}/reply`, { method: 'POST', body: 'r' })).status === 401);
+        const roster = `${relay.origin}/roster/${randomBytes(32).toString('hex')}`;
+        check('roster write without the key → 401', (await fetch(roster, { method: 'PUT', body: 'r' })).status === 401);
+        check('roster write with the key → 201', (await fetch(roster, { method: 'PUT', body: 'r', headers: auth })).status === 201);
+        check('roster read without the key → 401', (await fetch(roster)).status === 401);
+        check('roster read with the key → 200', (await fetch(roster, { headers: auth })).status === 200);
     } catch (e) {
         check('suite: registration key', false, e.stack);
         if (relay.log) console.log(relay.log());

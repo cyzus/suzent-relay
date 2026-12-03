@@ -23,6 +23,10 @@ import {
     PAIR_SLOTS,
     PROTOCOL,
     PairStore,
+    ROSTER_ERRORS,
+    ROSTER_MAX_BYTES,
+    ROSTER_TTL_MS,
+    RosterBoxes,
     VERSION,
     WEBHOOK_MAX_BODY,
     WEBHOOK_SPOOL_LIMIT,
@@ -39,6 +43,7 @@ import {
     pairSlotNeedsKey,
     parseClientPath,
     parsePairPath,
+    parseRosterPath,
     sanitizeCloseCode,
     sha256hex,
     turnCredentials,
@@ -93,7 +98,7 @@ export default {
         const url = new URL(request.url);
 
         if (url.pathname === '/healthz') {
-            return json(200, { ok: true, edition: 'cloudflare', version: VERSION, protocol: relayProtocol(env), features: ['pair'] });
+            return json(200, { ok: true, edition: 'cloudflare', version: VERSION, protocol: relayProtocol(env), features: ['pair', 'roster'] });
         }
 
         if (url.pathname === '/') {
@@ -127,6 +132,9 @@ export default {
 
         const pair = parsePairPath(url.pathname);
         if (pair) return pairRequest(request, env, pair);
+
+        const rosterId = parseRosterPath(url.pathname);
+        if (rosterId) return rosterRequest(request, env, rosterId);
 
         const parsed = parseClientPath(url.pathname);
         if (!parsed) return json(404, { error: 'Not found' });
@@ -182,6 +190,61 @@ async function pairRequest(request, env, { id, slot }) {
     const fwd = new Request(`https://tunnel/pair/${id}/${slot}`, { method: request.method, body });
     fwd.headers.set('x-alma-tunnel-role', 'pair');
     return env.TUNNEL.get(env.TUNNEL.idFromName(`pair:${id}`)).fetch(fwd);
+}
+
+/**
+ * `/roster/<id>`: sealed device lists (see ../shared.mjs). Each relay user's
+ * boxes, or all boxes of a relay shared by key, live in one Durable Object's
+ * SQLite storage, so the per-user and total limits can be counted there.
+ */
+async function rosterRequest(request, env, id) {
+    if (request.method !== 'GET' && request.method !== 'PUT') return json(405, { error: 'Method not allowed' });
+    if (Number(request.headers.get('content-length') || 0) > ROSTER_MAX_BYTES) return json(413, { error: 'Too large' });
+    const auth = await authorize(env, bearerOf(request.headers.get('authorization')));
+    if (!auth.ok) return json(401, { error: auth.message });
+    let body = null;
+    if (request.method === 'PUT') {
+        body = await request.arrayBuffer();
+        if (body.byteLength > ROSTER_MAX_BYTES) return json(413, { error: 'Too large' });
+    }
+    const fwd = new Request(`https://tunnel/roster/${id}`, { method: request.method, body });
+    fwd.headers.set('x-alma-tunnel-role', 'roster');
+    fwd.headers.set('x-roster-ip', request.headers.get('cf-connecting-ip') || '');
+    if (auth.subject !== null) fwd.headers.set('x-roster-subject', auth.subject);
+    const bucket = auth.subject === null ? 'roster:shared' : `roster:user:${await sha256hex(auth.subject)}`;
+    return env.TUNNEL.get(env.TUNNEL.idFromName(bucket)).fetch(fwd);
+}
+
+/** Roster boxes in a Durable Object's SQLite storage. */
+class SqlRosterStorage {
+    constructor(sql) {
+        this.sql = sql;
+        sql.exec('CREATE TABLE IF NOT EXISTS roster_box (id TEXT PRIMARY KEY, bytes BLOB NOT NULL, subject TEXT, touched INTEGER NOT NULL)');
+    }
+    get(id) {
+        const [row] = [...this.sql.exec('SELECT bytes, subject, touched FROM roster_box WHERE id = ?', id)];
+        return row ? { bytes: new Uint8Array(row.bytes), subject: row.subject ?? null, touched: row.touched } : null;
+    }
+    set(id, { bytes, subject, touched }) {
+        this.sql.exec('INSERT OR REPLACE INTO roster_box (id, bytes, subject, touched) VALUES (?, ?, ?, ?)', id, bytes, subject, touched);
+    }
+    touch(id, touched) {
+        this.sql.exec('UPDATE roster_box SET touched = ? WHERE id = ?', touched, id);
+    }
+    count(subject) {
+        const [row] =
+            subject === undefined
+                ? [...this.sql.exec('SELECT COUNT(*) AS n FROM roster_box')]
+                : [...this.sql.exec('SELECT COUNT(*) AS n FROM roster_box WHERE subject = ?', subject)];
+        return row.n;
+    }
+    expire(before) {
+        this.sql.exec('DELETE FROM roster_box WHERE touched <= ?', before);
+    }
+    oldest() {
+        const [row] = [...this.sql.exec('SELECT MIN(touched) AS t FROM roster_box')];
+        return row?.t ?? null;
+    }
 }
 
 function clientRequest(target, init) {
@@ -333,6 +396,7 @@ export class TunnelDO extends DurableObject {
         if (role === 'agent') return this.acceptAgent();
         if (role === 'probe') return this.agentSocket() ? new Response(null, { status: 204 }) : offline();
         if (role === 'pair') return this.pairSlot(request);
+        if (role === 'roster') return this.rosterBox(request);
         if (role === 'client') {
             if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
                 return this.acceptClientSocket(request);
@@ -340,6 +404,36 @@ export class TunnelDO extends DurableObject {
             return this.tunnelHttp(request);
         }
         return json(400, { error: 'Bad tunnel request' });
+    }
+
+    rosterBoxes() {
+        this.roster ??= new RosterBoxes(new SqlRosterStorage(this.ctx.storage.sql));
+        return this.roster;
+    }
+
+    async rosterBox(request) {
+        const id = parseRosterPath(new URL(request.url).pathname);
+        const subject = request.headers.get('x-roster-subject');
+        const boxes = this.rosterBoxes();
+        if (request.method === 'GET') {
+            const bytes = boxes.get(id, subject);
+            if (!bytes) return json(404, { error: 'No such box' });
+            return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' } });
+        }
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        const status = boxes.put(id, bytes, { subject, ip: request.headers.get('x-roster-ip') || '' });
+        // Wake up once the oldest box would expire, so idle boxes are dropped
+        // even when nobody asks for them again.
+        const oldest = boxes.storage.oldest();
+        if (oldest !== null) await this.ctx.storage.setAlarm(oldest + ROSTER_TTL_MS + 1000);
+        return json(status, status < 300 ? { ok: true } : { error: ROSTER_ERRORS[status] });
+    }
+
+    async alarm() {
+        const boxes = this.rosterBoxes();
+        boxes.sweep();
+        const oldest = boxes.storage.oldest();
+        if (oldest !== null) await this.ctx.storage.setAlarm(oldest + ROSTER_TTL_MS + 1000);
     }
 
     async pairSlot(request) {

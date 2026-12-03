@@ -113,6 +113,7 @@ paces them to the desktop.
 | `ANY /c/<token>/…` | Tunneled HTTP / WebSocket traffic to one desktop |
 | `POST /turn` | Short-lived TURN credentials (`Authorization: Bearer <key or relay token>` when the relay is gated); `404` if TURN is not configured |
 | `GET/POST /pair/<id>/<slot>` | Pairing mailbox for adding a device to a Suzent identity (below) |
+| `GET/PUT /roster/<id>` | Sealed device list of a Suzent identity, for devices on different networks (below) |
 
 ## Pairing mailboxes
 
@@ -133,6 +134,33 @@ sealed by the devices, so the relay only holds ciphertext.
   the Cloudflare edition keeps each in its own Durable Object, in memory.
 
 `/healthz` lists `"pair"` in `features` on relays that have mailboxes.
+
+## Roster boxes
+
+A Suzent identity's devices keep their signed device list (the roster) in step
+over the LAN when they can. For devices that never share a network, each
+identity has one box here. `<id>` is 64 lower-case hex characters derived from
+a secret that only the identity's devices hold, and the contents are sealed
+with a key derived from the same secret, so the relay sees neither the list nor
+who it belongs to.
+
+- `PUT` writes the box (`201` the first time, `200` after), overwriting what
+  was there; `GET` reads it (`404` if there is none). The devices merge what
+  they read, so the last write winning is fine.
+- Both need `Authorization: Bearer <key or relay token>` when the relay is
+  gated (`401` otherwise). With relay tokens a box belongs to the token's user:
+  another user gets `403` writing it and `404` reading it.
+- A body over 64 KiB gets `413`.
+- A box nobody read or wrote for 90 days is dropped.
+- A relay shared by key holds at most 10,000 boxes (`507`) and takes 60
+  writes per 10 minutes from one address (`429`). A relay with tokens gives
+  each user 4 boxes (`507`).
+- The Node edition keeps boxes in memory, so a restart empties them; the next
+  device to sync writes its list again. The Cloudflare edition keeps them in
+  Durable Object storage: one object per token user, or one for a relay
+  shared by key.
+
+`/healthz` lists `"roster"` in `features` on relays that have boxes.
 
 ## Limits
 
