@@ -129,7 +129,7 @@ sealed by the devices, so the relay only holds ciphertext.
   when the relay is gated (`401` otherwise).
 - `offer` comes from the new device and needs no key, only an open mailbox
   (`404` without one).
-- A second write to a slot gets `409`; a body over 64 KiB gets `413`.
+- A second write to a slot gets `409`; a body over 64 KiB (256 KiB for `reply`, which carries the roster) gets `413`.
 - A mailbox lasts 120 s. The Node edition keeps at most 1024 at once (`503`);
   the Cloudflare edition keeps each in its own Durable Object, in memory.
 

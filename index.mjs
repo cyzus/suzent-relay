@@ -28,7 +28,7 @@ import {
     BIN,
     BODY_SLICE,
     BODY_WINDOW,
-    PAIR_MAX_SLOT,
+    pairMaxBytes,
     PAIR_SLOTS,
     PairStore,
     VERSION,
@@ -392,7 +392,7 @@ function handlePair(req, res, id, slot) {
         return;
     }
     if (req.method !== 'POST') return respondJson(res, 405, { error: 'Method not allowed' });
-    if (Number(req.headers['content-length'] || 0) > PAIR_MAX_SLOT) {
+    if (Number(req.headers['content-length'] || 0) > pairMaxBytes(slot)) {
         respondJson(res, 413, { error: 'Too large' });
         dropAfterReply(req, res);
         return;
@@ -406,7 +406,7 @@ function handlePair(req, res, id, slot) {
         let size = 0;
         for await (const chunk of req) {
             size += chunk.length;
-            if (size > PAIR_MAX_SLOT) {
+            if (size > pairMaxBytes(slot)) {
                 respondJson(res, 413, { error: 'Too large' });
                 dropAfterReply(req, res);
                 return;

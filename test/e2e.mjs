@@ -377,8 +377,9 @@ for (const PROTO of [1, 2]) {
             check('pairing: offer is written once', (await post('offer', 'o')).status === 201 && (await post('offer', 'x')).status === 409);
             check('pairing: offer reads back', (await (await fetch(`${box}/offer`)).text()) === 'o');
             check('pairing: unknown slot → 404', (await post('other', 'x')).status === 404);
-            check('pairing: slot over 64 KiB → 413', (await post('reply', new Uint8Array(64 * 1024 + 1))).status === 413);
-            check('pairing: reply still writable', (await post('reply', 'r')).status === 201);
+            check('pairing: reply over 256 KiB → 413', (await post('reply', new Uint8Array(256 * 1024 + 1))).status === 413);
+            check('pairing: offer over 64 KiB → 413', (await post('offer', new Uint8Array(64 * 1024 + 1))).status === 413);
+            check('pairing: a 256 KiB reply fits', (await post('reply', new Uint8Array(256 * 1024))).status === 201);
             check('pairing: bad mailbox id → 404', (await fetch(`${relay.origin}/pair/zz/hello`)).status === 404);
             const health = await (await fetch(`${relay.origin}/healthz`)).json();
             check('pairing: /healthz advertises it', health.features?.includes('pair'), JSON.stringify(health));

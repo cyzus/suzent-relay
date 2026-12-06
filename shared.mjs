@@ -214,6 +214,10 @@ export function isWebhookRequest(method, pathname) {
 // ---------------------------------------------------------------------------
 export const PAIR_SLOTS = ['hello', 'offer', 'reply'];
 export const PAIR_MAX_SLOT = 64 * 1024;
+// The reply carries the identity's roster, which grows with post-quantum
+// keys; only the adding device, holding the relay key, writes it.
+export const PAIR_MAX_REPLY = 256 * 1024;
+export const pairMaxBytes = (slot) => (slot === 'reply' ? PAIR_MAX_REPLY : PAIR_MAX_SLOT);
 export const PAIR_TTL_MS = 120_000;
 export const PAIR_MAX_BOXES = 1024;
 const PAIR_PATH = /^\/pair\/([a-f0-9]{64})\/([a-z]+)$/;
