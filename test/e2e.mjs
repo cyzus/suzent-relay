@@ -389,7 +389,8 @@ for (const PROTO of [1, 2]) {
             check('roster: first write → 201', (await fetch(box, { method: 'PUT', body: 'v1' })).status === 201);
             check('roster: overwrite → 200', (await fetch(box, { method: 'PUT', body: 'v2' })).status === 200);
             check('roster: reads the latest', (await (await fetch(box)).text()) === 'v2');
-            check('roster: over 64 KiB → 413', (await fetch(box, { method: 'PUT', body: new Uint8Array(64 * 1024 + 1) })).status === 413);
+            check('roster: 256 KiB fits', (await fetch(box, { method: 'PUT', body: new Uint8Array(256 * 1024) })).status === 200);
+            check('roster: over 256 KiB → 413', (await fetch(box, { method: 'PUT', body: new Uint8Array(256 * 1024 + 1) })).status === 413);
             check('roster: POST → 405', (await fetch(box, { method: 'POST', body: 'x' })).status === 405);
             check('roster: bad id → 404', (await fetch(`${relay.origin}/roster/zz`)).status === 404);
             const health = await (await fetch(`${relay.origin}/healthz`)).json();

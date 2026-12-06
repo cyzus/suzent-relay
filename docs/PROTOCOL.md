@@ -150,7 +150,7 @@ who it belongs to.
 - Both need `Authorization: Bearer <key or relay token>` when the relay is
   gated (`401` otherwise). With relay tokens a box belongs to the token's user:
   another user gets `403` writing it and `404` reading it.
-- A body over 64 KiB gets `413`.
+- A body over 256 KiB (room for a post-quantum roster, which carries ML-DSA keys and signatures) gets `413`.
 - A box nobody read or wrote for 90 days is dropped.
 - A relay shared by key holds at most 10,000 boxes (`507`) and takes 60
   writes per 10 minutes from one address (`429`). A relay with tokens gives

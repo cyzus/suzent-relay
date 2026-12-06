@@ -269,7 +269,7 @@ export class PairStore {
 // relay key (or a relay token). A box nobody touched for 90 days is dropped,
 // and a dropped or lost box is simply written again by the next device.
 // ---------------------------------------------------------------------------
-export const ROSTER_MAX_BYTES = 64 * 1024;
+export const ROSTER_MAX_BYTES = 256 * 1024;
 export const ROSTER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 // A relay shared by key: every box counts against one total.
 export const ROSTER_MAX_BOXES = 10_000;
