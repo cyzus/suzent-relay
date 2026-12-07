@@ -377,8 +377,9 @@ for (const PROTO of [1, 2]) {
             check('pairing: offer is written once', (await post('offer', 'o')).status === 201 && (await post('offer', 'x')).status === 409);
             check('pairing: offer reads back', (await (await fetch(`${box}/offer`)).text()) === 'o');
             check('pairing: unknown slot → 404', (await post('other', 'x')).status === 404);
-            check('pairing: slot over 64 KiB → 413', (await post('reply', new Uint8Array(64 * 1024 + 1))).status === 413);
-            check('pairing: reply still writable', (await post('reply', 'r')).status === 201);
+            check('pairing: reply over 256 KiB → 413', (await post('reply', new Uint8Array(256 * 1024 + 1))).status === 413);
+            check('pairing: offer over 64 KiB → 413', (await post('offer', new Uint8Array(64 * 1024 + 1))).status === 413);
+            check('pairing: a 256 KiB reply fits', (await post('reply', new Uint8Array(256 * 1024))).status === 201);
             check('pairing: bad mailbox id → 404', (await fetch(`${relay.origin}/pair/zz/hello`)).status === 404);
             const health = await (await fetch(`${relay.origin}/healthz`)).json();
             check('pairing: /healthz advertises it', health.features?.includes('pair'), JSON.stringify(health));
@@ -389,7 +390,8 @@ for (const PROTO of [1, 2]) {
             check('roster: first write → 201', (await fetch(box, { method: 'PUT', body: 'v1' })).status === 201);
             check('roster: overwrite → 200', (await fetch(box, { method: 'PUT', body: 'v2' })).status === 200);
             check('roster: reads the latest', (await (await fetch(box)).text()) === 'v2');
-            check('roster: over 64 KiB → 413', (await fetch(box, { method: 'PUT', body: new Uint8Array(64 * 1024 + 1) })).status === 413);
+            check('roster: 256 KiB fits', (await fetch(box, { method: 'PUT', body: new Uint8Array(256 * 1024) })).status === 200);
+            check('roster: over 256 KiB → 413', (await fetch(box, { method: 'PUT', body: new Uint8Array(256 * 1024 + 1) })).status === 413);
             check('roster: POST → 405', (await fetch(box, { method: 'POST', body: 'x' })).status === 405);
             check('roster: bad id → 404', (await fetch(`${relay.origin}/roster/zz`)).status === 404);
             const health = await (await fetch(`${relay.origin}/healthz`)).json();

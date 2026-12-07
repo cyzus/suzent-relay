@@ -214,6 +214,10 @@ export function isWebhookRequest(method, pathname) {
 // ---------------------------------------------------------------------------
 export const PAIR_SLOTS = ['hello', 'offer', 'reply'];
 export const PAIR_MAX_SLOT = 64 * 1024;
+// The reply carries the identity's roster, which grows with post-quantum
+// keys; only the adding device, holding the relay key, writes it.
+export const PAIR_MAX_REPLY = 256 * 1024;
+export const pairMaxBytes = (slot) => (slot === 'reply' ? PAIR_MAX_REPLY : PAIR_MAX_SLOT);
 export const PAIR_TTL_MS = 120_000;
 export const PAIR_MAX_BOXES = 1024;
 const PAIR_PATH = /^\/pair\/([a-f0-9]{64})\/([a-z]+)$/;
@@ -269,7 +273,7 @@ export class PairStore {
 // relay key (or a relay token). A box nobody touched for 90 days is dropped,
 // and a dropped or lost box is simply written again by the next device.
 // ---------------------------------------------------------------------------
-export const ROSTER_MAX_BYTES = 64 * 1024;
+export const ROSTER_MAX_BYTES = 256 * 1024;
 export const ROSTER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 // A relay shared by key: every box counts against one total.
 export const ROSTER_MAX_BOXES = 10_000;

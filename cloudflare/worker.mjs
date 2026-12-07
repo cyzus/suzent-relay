@@ -19,7 +19,7 @@ import {
     BIN,
     BODY_SLICE,
     BODY_WINDOW,
-    PAIR_MAX_SLOT,
+    pairMaxBytes,
     PAIR_SLOTS,
     PROTOCOL,
     PairStore,
@@ -179,13 +179,13 @@ async function pairRequest(request, env, { id, slot }) {
     if (request.method !== 'GET' && request.method !== 'POST') return json(405, { error: 'Method not allowed' });
     let body = null;
     if (request.method === 'POST') {
-        if (Number(request.headers.get('content-length') || 0) > PAIR_MAX_SLOT) return json(413, { error: 'Too large' });
+        if (Number(request.headers.get('content-length') || 0) > pairMaxBytes(slot)) return json(413, { error: 'Too large' });
         if (pairSlotNeedsKey(slot)) {
             const auth = await authorize(env, bearerOf(request.headers.get('authorization')));
             if (!auth.ok) return json(401, { error: auth.message });
         }
         body = await request.arrayBuffer();
-        if (body.byteLength > PAIR_MAX_SLOT) return json(413, { error: 'Too large' });
+        if (body.byteLength > pairMaxBytes(slot)) return json(413, { error: 'Too large' });
     }
     const fwd = new Request(`https://tunnel/pair/${id}/${slot}`, { method: request.method, body });
     fwd.headers.set('x-alma-tunnel-role', 'pair');
