@@ -13,13 +13,20 @@ export class FakeAgent {
     /**
      * @param {{relay: string, code: string, backendPort: number, key?: string, wopenDelayMs?: number, agentQuery?: string, proto?: number}} opts
      *   `proto` is the protocol version offered in `register` (omitted: a
-     *   protocol-1 desktop that never mentions it).
+     *   protocol-1 desktop that never mentions it). With `resume`, the agent
+     *   keeps its backend sockets when its relay socket drops and lists them
+     *   in `register` when it connects again (`resumeOnly` narrows the list).
      */
     constructor(opts) {
         this.opts = opts;
         this.proto = 1; // negotiated
         this.registered = null; // the relay's `registered` frame
-        this.stats = { binaryIn: 0, binaryOut: 0, jsonData: 0, streamed: 0, bodyBytes: 0 };
+        this.stats = { binaryIn: 0, binaryOut: 0, jsonData: 0, streamed: 0, bodyBytes: 0, acks: 0, windowWaits: 0 };
+        // Protocol 3: per-stream bytes sent and not yet acknowledged, and the
+        // stream waiting for acks to resume.
+        this.window = Infinity;
+        this.unacked = new Map();
+        this.waiting = new Map();
         this.hreqs = []; // {id, stream, at}
         // While true, request body bytes are neither written nor acknowledged.
         this.holdBodies = false;
@@ -29,6 +36,7 @@ export class FakeAgent {
         this.closed = null; // {code, reason} once the relay closes us
         this.errors = [];
         this.pushReplies = [];
+        this.wcloses = []; // {id, code, reason} — wclose frames from the relay
     }
 
     /** Resolves once registered; rejects with the relay's error / close. */
@@ -36,7 +44,7 @@ export class FakeAgent {
         const { relay, code, key } = this.opts;
         const th = tokenHashOf(code);
         return new Promise((resolve, reject) => {
-            const ws = new WebSocket(`${relay.replace(/^http/, 'ws')}/agent?th=${th}${this.opts.agentQuery || ''}`, { maxPayload: 256 * 1024 * 1024 });
+            const ws = new WebSocket(`${relay.replace(/^http/, 'ws')}/agent?th=${th}${this.opts.agentQuery || ''}`, { maxPayload: 32 * 1024 * 1024 }); // the documented agent-frame cap, as a real desktop enforces
             this.ws = ws;
             let settled = false;
             const settle = (fn, v) => {
@@ -46,7 +54,17 @@ export class FakeAgent {
                 }
             };
             ws.on('open', () =>
-                ws.send(JSON.stringify({ t: 'register', tokenHash: th, name: 'test-desktop', ver: 'test', key, ...(this.opts.proto ? { proto: this.opts.proto } : {}) }))
+                ws.send(
+                    JSON.stringify({
+                        t: 'register',
+                        tokenHash: th,
+                        name: 'test-desktop',
+                        ver: 'test',
+                        key,
+                        ...(this.opts.proto ? { proto: this.opts.proto } : {}),
+                        ...(this.opts.resume ? { resume: [...this.sockets.keys()].filter(id => !this.opts.resumeOnly || this.opts.resumeOnly.includes(id)) } : {}),
+                    })
+                )
             );
             ws.on('message', (data, isBinary) => {
                 if (isBinary) {
@@ -56,7 +74,23 @@ export class FakeAgent {
                 const frame = JSON.parse(data.toString());
                 if (frame.t === 'registered') {
                     this.registered = frame;
-                    this.proto = this.opts.proto >= 2 && frame.proto >= 2 ? 2 : 1;
+                    this.proto = this.opts.proto >= 2 && frame.proto >= 2 ? Math.min(this.opts.proto, frame.proto) : 1;
+                    if (this.proto >= 3) this.window = frame.window;
+                    if (this.opts.resume) {
+                        // Sockets the relay did not keep are gone; the kept ones start a fresh window.
+                        const kept = new Set(frame.resumed || []);
+                        for (const [id, s] of this.sockets) {
+                            if (!kept.has(id)) {
+                                this.sockets.delete(id);
+                                s.terminate();
+                                continue;
+                            }
+                            this.unacked.set(id, 0);
+                            const release = this.waiting.get(id);
+                            this.waiting.delete(id);
+                            release?.();
+                        }
+                    }
                     return settle(resolve);
                 }
                 if (frame.t === 'error') {
@@ -67,7 +101,7 @@ export class FakeAgent {
             });
             ws.on('close', (c, r) => {
                 this.closed = { code: c, reason: r.toString() };
-                for (const s of this.sockets.values()) s.terminate();
+                if (!this.opts.resume) for (const s of this.sockets.values()) s.terminate();
                 settle(reject, new Error(`closed ${c} ${r}`));
             });
             ws.on('error', err => settle(reject, err));
@@ -84,17 +118,51 @@ export class FakeAgent {
         this.ws.send(encodeBinary(kind, id, payload));
     }
 
-    /** Response body bytes, as hchunk JSON (protocol 1) or HCHUNK (2). */
-    sendBody(id, bytes) {
+    /**
+     * Response body bytes, as hchunk JSON (protocol 1) or HCHUNK (2).
+     * With `corrupt` (protocol 1 only) the base64 payload gets characters
+     * outside the alphabet in front of it: the relay must not fall over such
+     * a frame.
+     */
+    sendBody(id, bytes, { corrupt = false } = {}) {
         if (this.proto >= 2) return this.sendBinary(BIN.HCHUNK, id, bytes);
         this.stats.jsonData++;
-        this.send({ t: 'hchunk', id, b: Buffer.from(bytes).toString('base64') });
+        const b64 = Buffer.from(bytes).toString('base64');
+        this.send({ t: 'hchunk', id, b: corrupt ? `!!!${b64}` : b64 });
     }
 
     sendWs(id, data, isBinary) {
         if (this.proto >= 2) return this.sendBinary(isBinary ? BIN.WBIN : BIN.WTEXT, id, data);
         this.stats.jsonData++;
         this.send(isBinary ? { t: 'wmsg', id, b: Buffer.from(data).toString('base64') } : { t: 'wmsg', id, s: data.toString() });
+    }
+
+    /** Protocol 3: count `n` bytes sent on stream `id`; pause it with `hold()` once its window is full. */
+    spent(id, n, hold, release) {
+        if (this.proto < 3) return;
+        const unacked = (this.unacked.get(id) || 0) + n;
+        this.unacked.set(id, unacked);
+        if (unacked >= this.window && !this.waiting.has(id)) {
+            this.stats.windowWaits++;
+            hold();
+            this.waiting.set(id, release);
+        }
+    }
+
+    acked(id, n) {
+        this.stats.acks++;
+        const unacked = Math.max(0, (this.unacked.get(id) || 0) - n);
+        this.unacked.set(id, unacked);
+        const release = this.waiting.get(id);
+        if (release && unacked < this.window) {
+            this.waiting.delete(id);
+            release();
+        }
+    }
+
+    forget(id) {
+        this.unacked.delete(id);
+        this.waiting.delete(id);
     }
 
     onBinary(data) {
@@ -132,6 +200,29 @@ export class FakeAgent {
         const { backendPort } = this.opts;
         switch (frame.t) {
             case 'hreq': {
+                // A test path: the desktop declares a content-length and then
+                // ends the response short of it. The phone's stream is
+                // truncated with nothing to see on either side.
+                if (frame.path.startsWith('/api/short-hend')) {
+                    this.send({ t: 'hres', id: frame.id, status: 200, headers: { 'content-length': '1000' } });
+                    this.sendBody(frame.id, Buffer.alloc(100, 'a'));
+                    this.send({ t: 'hend', id: frame.id });
+                    break;
+                }
+                // A test path: the desktop fails a response whose head is
+                // already out. The phone's response dies on the spot.
+                if (frame.path.startsWith('/api/herr-after-head')) {
+                    this.send({ t: 'hres', id: frame.id, status: 200, headers: { 'content-length': '1000' } });
+                    this.sendBody(frame.id, Buffer.alloc(100, 'b'));
+                    this.send({ t: 'herr', id: frame.id, message: 'the desktop gave up mid-response' });
+                    break;
+                }
+                // A test path: end the response before ever sending a head.
+                if (frame.path.startsWith('/api/no-head')) {
+                    this.sendBody(frame.id, Buffer.from('no-head-body'));
+                    this.send({ t: 'hend', id: frame.id });
+                    break;
+                }
                 const req = httpRequest(
                     {
                         host: '127.0.0.1',
@@ -141,22 +232,40 @@ export class FakeAgent {
                         headers: { ...frame.headers, 'accept-encoding': 'identity' },
                     },
                     res => {
-                        this.send({ t: 'hres', id: frame.id, status: res.statusCode, headers: res.headers });
+                        // A backend that asks for it gets its body sent with a
+                        // base64 payload that is not valid base64.
+                        const corrupt = res.headers['x-alma-corrupt-base64'] !== undefined;
+                        const headers = { ...res.headers };
+                        delete headers['x-alma-corrupt-base64'];
+                        this.send({ t: 'hres', id: frame.id, status: res.statusCode, headers });
+                        // `oneChunk` buffers the body and answers with a single
+                        // frame, deliberately past the window: a desktop that
+                        // replies with one huge `hchunk` is what the relay's
+                        // protocol-3 stall watch has to survive.
+                        const one = this.opts.oneChunk ? [] : null;
+                        // Reading stops while anything holds it: the stream's window or the relay socket.
+                        const holds = new Set();
+                        const hold = why => (holds.add(why), res.pause());
+                        const release = why => holds.delete(why) && !holds.size && res.resume();
                         res.on('data', chunk => {
-                            this.sendBody(frame.id, chunk);
+                            if (one) return void one.push(chunk);
+                            this.sendBody(frame.id, chunk, { corrupt });
+                            this.spent(frame.id, chunk.length, () => hold('window'), () => release('window'));
                             // Like Alma's desktop, wait for the relay socket to drain.
-                            if (this.ws.bufferedAmount > 1024 * 1024) {
-                                res.pause();
+                            if (this.ws.bufferedAmount > 1024 * 1024 && !holds.has('socket')) {
+                                hold('socket');
                                 const timer = setInterval(() => {
                                     if (this.ws.bufferedAmount < 256 * 1024 || this.ws.readyState !== WebSocket.OPEN) {
                                         clearInterval(timer);
-                                        res.resume();
+                                        release('socket');
                                     }
                                 }, 10);
                             }
                         });
                         res.on('end', () => {
                             this.http.delete(frame.id);
+                            this.forget(frame.id);
+                            if (one) this.sendBody(frame.id, Buffer.concat(one));
                             this.send({ t: 'hend', id: frame.id });
                         });
                     }
@@ -177,7 +286,11 @@ export class FakeAgent {
                 if (req) this.whenReleased(() => req.end());
                 break;
             }
+            case 'ack':
+                this.acked(frame.id, Number(frame.n));
+                break;
             case 'hcancel':
+                this.forget(frame.id);
                 this.http.get(frame.id)?.destroy();
                 this.http.delete(frame.id);
                 break;
@@ -185,8 +298,12 @@ export class FakeAgent {
                 const ws = new WebSocket(`ws://127.0.0.1:${backendPort}${frame.path}`);
                 this.sockets.set(frame.id, ws);
                 ws.on('open', () => setTimeout(() => this.send({ t: 'wopened', id: frame.id }), this.opts.wopenDelayMs || 0));
-                ws.on('message', (data, isBinary) => this.sendWs(frame.id, data, isBinary));
+                ws.on('message', (data, isBinary) => {
+                    this.sendWs(frame.id, data, isBinary);
+                    this.spent(frame.id, data.length, () => ws.pause(), () => ws.resume());
+                });
                 ws.on('close', (code, reason) => {
+                    this.forget(frame.id);
                     if (this.sockets.delete(frame.id)) this.send({ t: 'wclose', id: frame.id, code, reason: reason.toString() });
                 });
                 ws.on('error', err => {
@@ -202,6 +319,7 @@ export class FakeAgent {
                 break;
             }
             case 'wclose': {
+                this.wcloses.push({ id: frame.id, code: frame.code, reason: frame.reason });
                 const ws = this.sockets.get(frame.id);
                 this.sockets.delete(frame.id);
                 ws?.close();
@@ -211,6 +329,11 @@ export class FakeAgent {
                 this.pushReplies.push(frame);
                 break;
         }
+    }
+
+    /** The relay socket dies without a close frame, as when the network drops. */
+    drop() {
+        this.ws?.terminate();
     }
 
     close() {
