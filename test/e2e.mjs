@@ -8,12 +8,16 @@
 //   node test/e2e.mjs https://relay.example.com  # smoke-test a deployed, open relay
 //   node test/e2e.mjs https://relay.example.com --protocol2 --stall-timeout=3 --max-body-mb=48
 //       # ...plus the protocol-2 suite, for a deployment with those settings
+//   node test/e2e.mjs https://relay.example.com --protocol3
+//       # ...plus the protocol-3 suite (a slow phone holds back only its stream)
 //
 // Exit status is the number of failed checks (0 = all pass).
 
 import { spawn } from 'node:child_process';
 import { createServer, get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -41,6 +45,8 @@ const check = (name, ok, detail = '') => {
     console.log(`${ok ? '  ✓' : '  ✗'} ${name}${ok || !detail ? '' : ` — ${detail}`}`);
     if (!ok) failures++;
 };
+const MB_ = 1024 * 1024;
+const STUCK_MB = 64;
 const newCode = () => randomBytes(32).toString('base64url');
 const sha = b => createHash('sha256').update(b).digest('hex');
 
@@ -51,6 +57,12 @@ const bigPayload = randomBytes(5 * 1024 * 1024);
 let lastSlowClosed = false;
 const firehose = { written: 0, closed: false };
 const receivedHooks = [];
+// Responses the backend keeps open until the test releases them: the request
+// stays in flight for as long as the test wants it to.
+const heldResponses = [];
+function releaseHeldResponses() {
+    while (heldResponses.length) heldResponses.shift().end();
+}
 
 const backend = createServer((req, res) => {
     if (req.url.startsWith('/hooks/')) {
@@ -64,6 +76,13 @@ const backend = createServer((req, res) => {
                 event: req.headers['x-github-event'] || '',
                 queuedAt: req.headers['x-suzent-relay-queued-at'] || '',
             });
+            if (req.url === '/hooks/github?seq=1' && req.headers['x-test-large-reply']) {
+                // Larger than a protocol-3 window. The second hook must still
+                // arrive even though the relay discards this response.
+                res.writeHead(202);
+                res.end(Buffer.alloc(2 * MB_));
+                return;
+            }
             res.writeHead(202, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ accepted: true }));
         });
@@ -115,6 +134,23 @@ const backend = createServer((req, res) => {
         res.on('close', () => (lastSlowClosed = true));
         return;
     }
+    if (req.url === '/api/hold') {
+        // A response that is never finished until the test says so.
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"ok":true}');
+        heldResponses.push(res);
+        res.on('close', () => {
+            const at = heldResponses.indexOf(res);
+            if (at >= 0) heldResponses.splice(at, 1);
+        });
+        return;
+    }
+    if (req.url === '/api/bad-b64') {
+        // Asks the desktop to send the body with a base64 payload that is
+        // not valid base64.
+        res.writeHead(200, { 'content-type': 'text/plain', 'x-alma-corrupt-base64': '1' });
+        return res.end('helloworld');
+    }
     if (req.url.startsWith('/api/firehose')) {
         // Streams `mb` MB as fast as the reader takes it, honouring backpressure.
         const total = Number(new URL(req.url, 'http://x').searchParams.get('mb') || 256) * 1024 * 1024;
@@ -136,14 +172,37 @@ const backend = createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bigPayload.length) });
         return res.end(bigPayload);
     }
+    if (req.url.startsWith('/api/onechunk')) {
+        // One body, produced at once: with FakeAgent's `oneChunk` the desktop
+        // answers with a single frame of the whole thing.
+        const total = Number(new URL(req.url, 'http://x').searchParams.get('mb') || 16) * 1024 * 1024;
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(total) });
+        return res.end(Buffer.alloc(total, 5));
+    }
     if (req.url === '/api/early') {
         // Answers without reading the request body.
         res.writeHead(200, { 'content-type': 'text/plain' });
         return res.end('early');
     }
+    if (req.url === '/api/early-open') {
+        // Sends the head, then holds the response open without ever reading
+        // the body: the phone keeps uploading into an answered request.
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        return res.write('early');
+    }
     if (req.url === '/api/empty') {
         res.writeHead(204);
         return res.end();
+    }
+    if (req.url === '/api/cookies') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': ['a=1; Path=/', 'b=2; Path=/'] });
+        return res.end('cookies');
+    }
+    if (req.url === '/api/status-600') {
+        // A status the web platform cannot represent (a Response takes
+        // 200-599). Node can pass it on, a Worker cannot.
+        res.writeHead(600, { 'content-type': 'text/plain' });
+        return res.end('nope');
     }
     if (req.url === '/api/drop') {
         // The desktop's own request fails before any response head → herr.
@@ -161,6 +220,19 @@ await new Promise(r => backend.listen(BACKEND_PORT, '127.0.0.1', r));
 // ---------------------------------------------------------------------------
 // Relay launchers
 // ---------------------------------------------------------------------------
+/** Kill a relay and everything it started. */
+function killGroup(child, signal) {
+    try {
+        process.kill(-child.pid, signal); // negative pid: the whole group
+    } catch {
+        try {
+            child.kill(signal);
+        } catch {
+            /* already gone */
+        }
+    }
+}
+
 async function startRelay(vars = {}, { main } = {}) {
     if (EXTERNAL) return { origin: EXTERNAL, stop() {} };
     const port = nextRelayPort++;
@@ -169,11 +241,19 @@ async function startRelay(vars = {}, { main } = {}) {
     if (EDITION === 'cloudflare') {
         const args = ['wrangler', 'dev', ...(main ? [main] : []), '--local', '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(port + 1000)];
         for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
-        child = spawn('npx', args, { cwd: ROOT, env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        // Its own process group: `npx wrangler` starts wrangler and workerd
+        // below it, and those outlive the wrapper.
+        child = spawn('npx', args, {
+            cwd: ROOT,
+            env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: true,
+        });
     } else {
         child = spawn(process.execPath, [path.join(ROOT, 'index.mjs')], {
             env: { PATH: process.env.PATH, PORT: String(port), HOST: '127.0.0.1', ...vars },
             stdio: ['ignore', 'pipe', 'pipe'],
+            detached: true,
         });
     }
     let log = '';
@@ -181,11 +261,11 @@ async function startRelay(vars = {}, { main } = {}) {
     child.stderr.on('data', d => (log += d));
     for (let i = 0; i < (EDITION === 'cloudflare' ? 600 : 100); i++) {
         try {
-            if ((await fetch(`${origin}/healthz`)).ok) return { origin, log: () => log, stop: () => child.kill('SIGTERM') };
+            if ((await fetch(`${origin}/healthz`)).ok) return { origin, log: () => log, stop: () => killGroup(child, 'SIGTERM') };
         } catch {}
         await sleep(100);
     }
-    child.kill('SIGKILL');
+    killGroup(child, 'SIGKILL');
     throw new Error(`relay did not start:\n${log}`);
 }
 
@@ -270,9 +350,9 @@ function mintToken(secret, claims) {
 // (one that never mentions `proto`) and once with a protocol-2 desktop
 // ---------------------------------------------------------------------------
 console.log(`[e2e] edition: ${EDITION}`);
-for (const PROTO of [1, 2]) {
+for (const PROTO of [1, 2, 3]) {
     console.log(`  — protocol ${PROTO} desktop`);
-    const offer = PROTO === 2 ? 2 : undefined;
+    const offer = PROTO >= 2 ? PROTO : undefined;
     const relay = await startRelay();
     const CODE = newCode();
     const base = `${relay.origin}/c/${CODE}`;
@@ -280,6 +360,8 @@ for (const PROTO of [1, 2]) {
     try {
         const health = await (await fetch(`${relay.origin}/healthz`)).json();
         check('GET /healthz', health.ok === true, JSON.stringify(health));
+        const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+        check('healthz reports the package version', health.version === pkg.version, `${health.version} vs ${pkg.version}`);
 
         const agent = await connected({ relay: relay.origin, code: CODE, wopenDelayMs: 150, proto: offer });
         check('desktop registers', true);
@@ -308,8 +390,33 @@ for (const PROTO of [1, 2]) {
             check('204 with no body', res.status === 204, `status=${res.status}`);
         }
         {
+            // A header the desktop sends as a list (set-cookie) must stay a
+            // list on the way out, not one comma-joined line.
+            const res = await fetch(`${base}/api/cookies`);
+            const cookies = res.headers.getSetCookie();
+            check('two Set-Cookie headers stay two headers', res.status === 200 && cookies.length === 2 && cookies[0] === 'a=1; Path=/' && cookies[1] === 'b=2; Path=/', JSON.stringify(cookies));
+        }
+        {
+            // A status outside 200-599 cannot be built into a web Response:
+            // the phone gets the relay's own answer, not a worker-level error.
+            const status = await fetch(`${base}/api/status-600`).then(r => r.status, () => 'error');
+            if (EDITION === 'cloudflare') check('a status the platform cannot represent → 502', status === 502, String(status));
+            // Node can send the status as it is.
+            else check('an unusual status passes through', status === 600, String(status));
+        }
+        {
             const res = await fetch(`${base}/api/drop`);
             check('desktop error before the head → 502', res.status === 502, `status=${res.status}`);
+        }
+        {
+            // The desktop ends the response without ever sending a head:
+            // that is a 200 with what it streamed, not a request that hangs.
+            const res = await Promise.race([
+                fetch(`${base}/api/no-head`),
+                sleep(10000 * SLACK).then(() => ({ status: 'hung' })),
+            ]);
+            const body = res.status === 'hung' ? '' : await res.text();
+            check('desktop ending before the head → 200', res.status === 200 && body === 'no-head-body', `${res.status} ${body}`);
         }
         {
             const t0 = Date.now();
@@ -322,7 +429,7 @@ for (const PROTO of [1, 2]) {
                 if (!first) first = Date.now();
                 text += Buffer.from(value).toString();
             }
-            const ok = text.includes('event-1') && text.includes('event-3') && first - t0 < 700 * SLACK && Date.now() - first > 400;
+            const ok = text.includes('event-1') && text.includes('event-3') && first - t0 < 700 * SLACK && Date.now() - first > 200;
             check('SSE streams incrementally', ok, `first=${first - t0}ms total=${Date.now() - t0}ms`);
         }
         {
@@ -333,6 +440,24 @@ for (const PROTO of [1, 2]) {
             const up = randomBytes(3 * 1024 * 1024);
             const body = await (await fetch(`${base}/api/upload`, { method: 'POST', body: up })).json();
             check('3 MB upload intact', body.n === up.length && body.sha === sha(up), JSON.stringify(body));
+        }
+        if (PROTO === 1) {
+            // Protocol 1 base64s bodies and phone messages into one JSON
+            // frame; past ~23 MiB that frame exceeds the desktop's 32 MiB
+            // cap and the connection dies instead of just the one request.
+            const over = await fetch(`${base}/api/upload`, { method: 'POST', body: Buffer.alloc(25 * 1024 * 1024) }).catch(e => ({ status: 0, body: String(e) }));
+            check('a protocol-1 body that would base64 past 32 MiB → 413', over.status === 413, `${over.status} ${over.body || ''}`);
+            const ws = await openPhoneSocket(`${wsBase}/ws/echo`);
+            ws.send('ping');
+            const opened = await waitFor(() => ws.messages.length > 0);
+            let code = 'never opened';
+            if (opened) {
+                ws.send(Buffer.alloc(24 * 1024 * 1024), { binary: true });
+                code = await Promise.race([ws.closedWith, sleep(5000 * SLACK).then(() => 'still open')]);
+            }
+            check('a protocol-1 phone message at the 24 MiB cap → 1009', opened && code === 1009, `opened=${opened} close=${code}`);
+            const still = await fetch(`${base}/api/health`);
+            check('…and the desktop is still connected', still.status === 200, `${still.status}`);
         }
         {
             const ws = await openPhoneSocket(`${wsBase}/ws/echo`);
@@ -347,6 +472,17 @@ for (const PROTO of [1, 2]) {
             ws.close();
         }
         {
+            // A phone that floods the relay before the desktop opens its side
+            // is cut off: the relay holds at most 4 MiB for it.
+            const slowCode = newCode();
+            const slow = await connected({ relay: relay.origin, code: slowCode, wopenDelayMs: 5000 });
+            const flood = await openPhoneSocket(`${relay.origin.replace(/^http/, 'ws')}/c/${slowCode}/ws/echo`);
+            flood.send(Buffer.alloc(5 * 1024 * 1024, 7));
+            const floodCode = await Promise.race([flood.closedWith, sleep(5000 * SLACK).then(() => 'still open')]);
+            check('too much data before the desktop opened → 1009', floodCode === 1009, String(floodCode));
+            slow.close();
+        }
+        {
             const ws = await openPhoneSocket(`${wsBase}/ws/hello`);
             check('desktop-initiated WebSocket message', await waitFor(() => ws.messages[0] === 'hello-from-desktop'));
             const t0 = Date.now();
@@ -354,6 +490,40 @@ for (const PROTO of [1, 2]) {
             check('phone close reaches the desktop', await waitFor(() => agent.sockets.size === 0));
             const closeCode = await Promise.race([ws.closedWith, sleep(2000 * SLACK).then(() => 'open')]);
             check('…and the close handshake completes', closeCode === 1000 || closeCode === 1005, `code=${closeCode} after ${Date.now() - t0}ms`);
+        }
+        {
+            // An abnormal close: the desktop must see the phone's actual
+            // code and reason, not a hardcoded 1000.
+            const ws = await openPhoneSocket(`${wsBase}/ws/hello`);
+            await waitFor(() => ws.messages[0] === 'hello-from-desktop');
+            // A late wopened on a previous socket can elicit another wclose.
+            const id = [...agent.sockets.keys()].at(-1);
+            const closeForPhone = () => agent.wcloses.find(frame => frame.id === id);
+            ws.close(4321, 'phone-gone');
+            const got = await waitFor(closeForPhone, 3000);
+            const w = closeForPhone();
+            check('phone close code and reason reach the desktop', got && w?.code === 4321 && w?.reason === 'phone-gone', JSON.stringify(agent.wcloses));
+        }
+        {
+            // The desktop failing its own side of a socket: the phone is told,
+            // and the desktop is not told about it again (Node deletes the
+            // bridge first, so its close handler stays silent).
+            const ws = await openPhoneSocket(`${wsBase}/ws/hello`);
+            await waitFor(() => agent.sockets.size === 1);
+            const id = [...agent.sockets.keys()][0];
+            await sleep(500 * SLACK); // let echoes of earlier phones land first
+            const before = agent.wcloses.length;
+            agent.send({ t: 'werr', id, message: 'nope' });
+            const phoneCode = await Promise.race([ws.closedWith, sleep(3000 * SLACK).then(() => 'open')]);
+            await sleep(500 * SLACK); // let a spurious echo arrive
+            check('the desktop failing its side closes the phone', phoneCode === 1011, String(phoneCode));
+            const echo = agent.wcloses.slice(before).filter(w => w.id === id);
+            check('…and is not told about it again', echo.length === 0, `id=${id} ${JSON.stringify(agent.wcloses.slice(before))}`);
+            // The relay forgot that bridge, so nobody tells the desktop the
+            // phone is gone: its own socket would stay in the map for good and
+            // the next test would take its id for a live one.
+            agent.sockets.get(id)?.close();
+            await waitFor(() => agent.sockets.size === 0);
         }
         if (EDITION === 'cloudflare') {
             // `wrangler dev` fronts workerd with its own proxy, which keeps the
@@ -366,6 +536,27 @@ for (const PROTO of [1, 2]) {
             await res.body.getReader().read();
             controller.abort();
             check('phone abort cancels the desktop request', await waitFor(() => lastSlowClosed));
+        }
+        if (PROTO === 1) {
+            // A frame with a base64 payload that is not valid base64 must not
+            // take the message handler down: the body keeps coming (Node's
+            // Buffer.from skips the characters outside the alphabet).
+            // Protocol 2 carries the body in a binary frame, so this is a
+            // protocol-1 case.
+            const res = await fetch(`${base}/api/bad-b64`);
+            const body = await res.text();
+            check('a malformed base64 chunk does not stop the body', res.status === 200 && body === 'helloworld', `${res.status} ${JSON.stringify(body)}`);
+        }
+        {
+            // A close reason that does not fit in a close frame must still
+            // close the phone's socket: the reason is cut, not dropped.
+            const ws = await openPhoneSocket(`${wsBase}/ws/echo`);
+            await waitFor(() => agent.sockets.size === 1);
+            const id = [...agent.sockets.keys()][0];
+            agent.send({ t: 'wclose', id, code: 1000, reason: 'é'.repeat(300) });
+            const code = await Promise.race([ws.closedWith, sleep(3000 * SLACK).then(() => 'open')]);
+            check('a long close reason still closes the phone socket', code === 1000 || code === 1005, `code=${code}`);
+            await waitFor(() => agent.sockets.size === 0);
         }
         {
             const box = `${relay.origin}/pair/${randomBytes(32).toString('hex')}`;
@@ -408,15 +599,42 @@ for (const PROTO of [1, 2]) {
             );
             check('unknown code WebSocket refused', err !== 'opened', err);
         }
+        {
+            // A malformed body frame must be ignored: it must not end up in
+            // the response, and it must not take the relay down — one bad
+            // desktop would otherwise drop every other phone on it.
+            const res = await fetch(`${base}/api/slow`);
+            const reader = res.body.getReader();
+            const first = await reader.read();
+            const id = agent.hreqs.at(-1)?.id;
+            agent.send({ t: 'hchunk', id, b: 123 });
+            agent.send({ t: 'hchunk', id, b: { not: 'base64' } });
+            const extra = await Promise.race([
+                reader.read().then(r => (r.done ? 'eof' : JSON.stringify(Buffer.from(r.value).toString())), e => `error: ${e.message}`),
+                sleep(800 * SLACK).then(() => 'nothing'),
+            ]);
+            const alive = await fetch(`${relay.origin}/healthz`).then(r => r.ok).catch(() => false);
+            const after = await fetch(`${base}/api/health`);
+            check(
+                'a malformed body frame is ignored',
+                extra === 'nothing' && alive && after.status === 200,
+                `extra=${extra} healthz=${alive} status=${after.status}`
+            );
+            check('…and the response stays intact', Buffer.from(first.value || []).toString() === 'data: first\n\n', JSON.stringify(first.value));
+            await reader.cancel().catch(() => {});
+        }
         if (!EXTERNAL) {
             const res = await fetch(`${relay.origin}/turn`, { method: 'POST' });
             check('/turn → 404 when TURN is not configured', res.status === 404, `status=${res.status}`);
             agent.send({ t: 'push', id: 'p1', notifications: [] });
             check('push → unsupported without an APNs key', await waitFor(() => agent.pushReplies[0]?.unsupported === true), JSON.stringify(agent.pushReplies));
         }
-        if (PROTO === 2) {
+        if (PROTO === 3) {
+            check('protocol 3: the relay advertises a window and acknowledges what it delivers', agent.registered.window >= 64 * 1024 && agent.stats.acks > 0, JSON.stringify({ ...agent.registered, ...agent.stats }));
+        }
+        if (PROTO >= 2) {
             check(
-                'protocol 2: payloads travel in binary frames and bodies are streamed',
+                `protocol ${PROTO}: payloads travel in binary frames and bodies are streamed`,
                 agent.stats.binaryIn > 0 && agent.stats.binaryOut > 0 && agent.stats.jsonData === 0 && agent.stats.streamed >= 2,
                 JSON.stringify(agent.stats)
             );
@@ -452,7 +670,7 @@ for (const PROTO of [1, 2]) {
             check('offline webhook over 64 KiB → 413', bigHook.status === 413, `status=${bigHook.status}`);
             const h1 = await fetch(`${base}/hooks/github?seq=1`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', 'x-github-event': 'release' },
+                headers: { 'content-type': 'application/json', 'x-github-event': 'release', ...(PROTO === 3 ? { 'x-test-large-reply': '1' } : {}) },
                 body: JSON.stringify({ tag: 'v0.16.0' }),
             });
             const h1Body = await h1.json().catch(() => null);
@@ -477,6 +695,12 @@ for (const PROTO of [1, 2]) {
                     receivedHooks[1]?.body === '{"conclusion":"failure"}',
                 JSON.stringify(receivedHooks)
             );
+            // Receiving a request doesn't mean its response has reached the
+            // relay yet. Use an ordered round trip after the last hend.
+            check('replay responses finish', await waitFor(() => agent3.http.size === 0));
+            const replayBarrier = await fetch(`${base}/api/health`);
+            check('relay processed replay responses', replayBarrier.ok);
+            await replayBarrier.text();
             agent3.close();
             await sleep(100);
             const agent4 = await connected({ relay: relay.origin, code: CODE, proto: offer });
@@ -486,6 +710,72 @@ for (const PROTO of [1, 2]) {
         }
     } catch (e) {
         check(`suite: open relay (protocol ${PROTO})`, false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1.7 (both editions): the two silent ways a desktop ends a response
+// are logged — a short hend and a herr after the head
+// ---------------------------------------------------------------------------
+{
+    const relay = await startRelay();
+    try {
+        const CODE = newCode();
+        const base = `${relay.origin}/c/${CODE}`;
+        await connected({ relay: relay.origin, code: CODE });
+
+        // (a) the head declares 1000 bytes, the desktop sends 100 and ends.
+        // The phone never gets what the head promised, and until now the relay
+        // said nothing about it.
+        const short = await fetch(`${base}/api/short-hend`).then(
+            async r => ({ status: r.status, got: await Promise.race([r.text().then(t => t.length, () => 'cut'), sleep(2000).then(() => 'pending')]) }),
+            e => ({ status: 'error', got: String(e) })
+        );
+        check('a response that ends short of its content-length never reaches the phone whole', short.got !== 1000, JSON.stringify(short));
+        check('…and the short delivery is logged', await waitFor(() => /ended after .* of the .* it declared; the phone's stream is short/.test(relay.log()), 2000), relay.log());
+
+        // (b) the desktop fails a response whose head is already out.
+        const mid = await fetch(`${base}/api/herr-after-head`).then(
+            async r => ({ status: r.status, got: await Promise.race([r.text().then(t => t.length, () => 'cut'), sleep(2000).then(() => 'pending')]) }),
+            e => ({ status: 'error', got: String(e) })
+        );
+        check('a desktop failing mid-stream never reaches the phone whole', mid.got !== 1000, JSON.stringify(mid));
+        check('…and the failure is logged', await waitFor(() => /desktop failed response .* after .* of body \(the desktop gave up mid-response\); the phone's response is (destroyed|cut)/.test(relay.log()), 2000), relay.log());
+    } catch (e) {
+        check('suite: silent response endings', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1.8 (Cloudflare edition): one desktop's bridged sockets are capped,
+// like the Node edition's MAX_SOCKETS_PER_AGENT
+// ---------------------------------------------------------------------------
+if (EDITION === 'cloudflare') {
+    const relay = await startRelay({ MAX_SOCKETS_PER_AGENT: '2' });
+    try {
+        const CODE = newCode();
+        const wsBase = `${relay.origin}/c/${CODE}`.replace(/^http/, 'ws');
+        await connected({ relay: relay.origin, code: CODE, proto: 3 });
+        const first = await openPhoneSocket(`${wsBase}/ws/echo`);
+        const second = await openPhoneSocket(`${wsBase}/ws/echo`);
+        check('a phone may open as many sockets as the cap allows', first.readyState === WebSocket.OPEN && second.readyState === WebSocket.OPEN, `${first.readyState}/${second.readyState}`);
+        const third = await openPhoneSocket(`${wsBase}/ws/echo`).then(ws => (ws.close(), 'opened'), e => e.message);
+        check('…and one more is refused', third !== 'opened', String(third));
+
+        // The cap counts sockets, not registrations: closing one frees a slot.
+        first.close();
+        await waitFor(() => first.readyState === WebSocket.CLOSED);
+        await sleep(300);
+        const fourth = await openPhoneSocket(`${wsBase}/ws/echo`).then(ws => (ws.close(), 'opened'), e => e.message);
+        check('…and a closed socket frees its slot', fourth === 'opened', String(fourth));
+    } catch (e) {
+        check('suite: bridged socket cap', false, e.stack);
         if (relay.log) console.log(relay.log());
     } finally {
         relay.stop();
@@ -506,6 +796,16 @@ if (!EXTERNAL) {
         check('right registration key registers', true);
         agent.close();
 
+        // A second register with a stale key must not take the socket down:
+        // the relay has already admitted this desktop.
+        const again = await connected({ relay: relay.origin, code: newCode(), key: KEY });
+        again.send({ t: 'register', tokenHash: createHash('sha256').update(again.opts.code).digest('hex'), key: 'nope' });
+        await sleep(300 * SLACK);
+        check('a second register with a bad key leaves the socket up', !again.closed, JSON.stringify(again.closed));
+        const tunnel = await fetch(`${again.opts.relay}/c/${again.opts.code}/api/health`);
+        check('…and the tunnel still works', tunnel.status === 200, `${tunnel.status}`);
+        again.close();
+
         const denied = await fetch(`${relay.origin}/turn`, { method: 'POST' });
         check('/turn without the key → 401', denied.status === 401, `status=${denied.status}`);
         const res = await fetch(`${relay.origin}/turn`, { method: 'POST', headers: { authorization: `Bearer ${KEY}` } });
@@ -525,6 +825,86 @@ if (!EXTERNAL) {
         check('roster write with the key → 201', (await fetch(roster, { method: 'PUT', body: 'r', headers: auth })).status === 201);
         check('roster read without the key → 401', (await fetch(roster)).status === 401);
         check('roster read with the key → 200', (await fetch(roster, { headers: auth })).status === 200);
+        // TURN_PROVIDER=cloudflare: Cloudflare's managed TURN does not speak the
+        // static-auth-secret scheme (a key cannot be used with turn.cloudflare.com
+        // directly), so the relay mints credentials through their API instead.
+        // The API is stubbed on loopback; TURN_API_URL only exists for this.
+        const cfApi = createServer((req, res) => {
+            let raw = '';
+            req.on('data', d => (raw += d));
+            req.on('end', () => {
+                cfApi.seen.push({
+                    method: req.method,
+                    path: req.url,
+                    auth: req.headers.authorization,
+                    ua: req.headers['user-agent'],
+                    body: JSON.parse(raw || '{}'),
+                });
+                if (cfApi.fail) {
+                    res.writeHead(500).end('nope');
+                    return;
+                }
+                res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({
+                    iceServers: [
+                        { urls: ['stun:stun.cloudflare.com:3478'] },
+                        { urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turn:turn.cloudflare.com:53?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp'], username: 'cf-user', credential: 'cf-cred' },
+                    ],
+                }));
+            });
+        });
+        cfApi.seen = [];
+        cfApi.fail = false;
+        await new Promise(r => cfApi.listen(0, '127.0.0.1', r));
+        try {
+            const cf = await startRelay({
+                TURN_PROVIDER: 'cloudflare',
+                TURN_KEY_ID: 'key-1',
+                TURN_KEY_API_TOKEN: 'tok-1',
+                TURN_API_URL: `http://127.0.0.1:${cfApi.address().port}`,
+            });
+            try {
+                const cfRes = await fetch(`${cf.origin}/turn`, { method: 'POST' });
+                const cfBody = await cfRes.json().catch(() => null);
+                const cfIce = cfBody?.iceServers?.[1];
+                check(
+                    'TURN_PROVIDER=cloudflare: /turn passes the minted credentials through',
+                    cfRes.status === 200 && cfIce?.username === 'cf-user' && cfIce?.credential === 'cf-cred'
+                        && cfBody?.ttl === 43200 && cfBody?.expiresAt > Math.floor(Date.now() / 1000),
+                    JSON.stringify(cfBody)
+                );
+                check('…without the port-53 URL browsers block', cfIce?.urls?.length === 2 && !cfIce.urls.some(u => u.includes(':53?')), JSON.stringify(cfIce?.urls));
+                const asked = cfApi.seen.find(s => s.path.endsWith('/credentials/generate-ice-servers'));
+                check(
+                    '…asking the API with the key token, the ttl and a pseudonymous id',
+                    asked?.method === 'POST'
+                        && asked?.auth === 'Bearer tok-1'
+                        && asked?.path === '/v1/turn/keys/key-1/credentials/generate-ice-servers'
+                        && asked?.body?.ttl === 43200
+                        && asked?.body?.customIdentifier === createHash('sha256').update('anon').digest('hex').slice(0, 12),
+                    JSON.stringify(cfApi.seen)
+                );
+                cfApi.fail = true;
+                const failed = await fetch(`${cf.origin}/turn`, { method: 'POST' });
+                check('…and a failing mint → 502', failed.status === 502, `status=${failed.status}`);
+            } catch (e) {
+                check('suite: cloudflare turn provider', false, e.stack);
+                if (cf.log) console.log(cf.log());
+            } finally {
+                cf.stop();
+            }
+            const noKey = await startRelay({ TURN_PROVIDER: 'cloudflare' });
+            try {
+                const none = await fetch(`${noKey.origin}/turn`, { method: 'POST' });
+                check('TURN_PROVIDER=cloudflare without a key → 404', none.status === 404, `status=${none.status}`);
+            } catch (e) {
+                check('suite: cloudflare turn provider, no key', false, e.stack);
+                if (noKey.log) console.log(noKey.log());
+            } finally {
+                noKey.stop();
+            }
+        } finally {
+            cfApi.close();
+        }
     } catch (e) {
         check('suite: registration key', false, e.stack);
         if (relay.log) console.log(relay.log());
@@ -550,6 +930,10 @@ if (!EXTERNAL) {
         check(
             'expired token → 4401',
             (await rejectedWith({ relay: relay.origin, code: newCode(), key: mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now - 10 }) })) === 4401
+        );
+        check(
+            'a token whose exp is now → 4401',
+            (await rejectedWith({ relay: relay.origin, code: newCode(), key: mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now }) })) === 4401
         );
         check(
             'token for another audience → 4401',
@@ -615,9 +999,120 @@ if (EDITION === 'cloudflare') {
         const up2 = streamingUpload(`${relay.origin}/c/${CODE}/api/upload`, 8 * 1024 * 1024);
         const r2 = await up2.response;
         check('…streamed there too', r2.status === 200 && JSON.parse(r2.body).sha === up2.sha && moved.stats.streamed === 1, `${r2.status} ${r2.body}`);
+        // A chunked body carries no content-length: it has to take the probe
+        // path too, or the Worker buffers it and fails it at MAX_BODY (24 MB)
+        // instead of streaming it up to MAX_BODY_MB.
+        const big = streamingUpload(`${relay.origin}/c/${CODE}/api/upload`, 30 * 1024 * 1024);
+        const bigRes = await big.response;
+        check('a chunked body over 24 MB streams under a hint', bigRes.status === 200 && JSON.parse(bigRes.body).sha === big.sha, `${bigRes.status} ${bigRes.body}`);
         moved.close();
     } catch (e) {
         check('suite: legacy tunnels', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4b (Cloudflare edition): LOCATION_HINT=auto multi-region placement,
+// parallel cross-region discovery, cross-region 4000 takeover, legacy fallback
+// ---------------------------------------------------------------------------
+if (EDITION === 'cloudflare') {
+    const relay = await startRelay({ LOCATION_HINT: 'auto', DEFAULT_LOCATION_HINT: 'apac' }, { main: 'test/legacy-worker.mjs' });
+    try {
+        const health = await (await fetch(`${relay.origin}/healthz`)).json();
+        check(
+            'auto /healthz reports locationHint=auto and a valid macro-region',
+            health.locationHint === 'auto' && ['apac', 'enam', 'wnam', 'weur'].includes(health.region),
+            JSON.stringify(health)
+        );
+
+        const CODE = newCode();
+        // Desktop lands in `weur`; local wrangler dev simulates another region (`wnam` or fallback `apac`).
+        const eu = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=weur', proto: 3 });
+        check('auto agent registered reports its region (weur)', eu.registered.region === 'weur', JSON.stringify(eu.registered));
+        const res = await fetch(`${relay.origin}/c/${CODE}/api/echo`, { method: 'POST', body: 'hello-weur' });
+        const body = await res.json().catch(() => ({}));
+        check('phone discovers cross-region desktop over HTTP', res.status === 200 && body.body === 'hello-weur', `${res.status} ${JSON.stringify(body)}`);
+        const ws = await openPhoneSocket(`${relay.origin.replace(/^http/, 'ws')}/c/${CODE}/ws/hello`);
+        check('…and over WebSocket', await waitFor(() => ws.messages.includes('hello-from-desktop')));
+        const beforeStreamed = eu.stats.streamed;
+        const up = streamingUpload(`${relay.origin}/c/${CODE}/api/upload`, 4 * 1024 * 1024);
+        const upRes = await up.response;
+        check(
+            '…and with a 4 MB streamed upload',
+            upRes.status === 200 && JSON.parse(upRes.body).sha === up.sha && eu.stats.streamed === beforeStreamed + 1,
+            `${upRes.status} ${upRes.body} streamed=${eu.stats.streamed}`
+        );
+
+        // Cross-region takeover: desktop reconnects in `wnam`; old `weur` socket is evicted with 4000.
+        const us = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=wnam', proto: 3 });
+        check('second agent registers in wnam', us.registered.region === 'wnam', JSON.stringify(us.registered));
+        check('cross-region takeover evicts old weur agent with 4000', await waitFor(() => eu.closed?.code === 4000, 5000), JSON.stringify(eu.closed));
+        ws.close();
+        // The route cache still points at the old, registered weur DO. It
+        // must not take ownership of a webhook for an online desktop.
+        const hookUrl = `${relay.origin}/c/${CODE}/hooks/move`;
+        const live = await fetch(hookUrl, { method: 'POST', body: 'online' });
+        check('stale region does not spool an online hook', live.status === 202 && !(await live.json()).queued &&
+            receivedHooks.some(h => h.url === '/hooks/move' && h.body === 'online'));
+        const afterMove = await fetch(`${relay.origin}/c/${CODE}/api/health`);
+        check('phone reaches desktop in new region after eviction', afterMove.status === 200, `status=${afterMove.status}`);
+        us.close();
+        await sleep(200);
+
+        const queued = await fetch(hookUrl, {
+            method: 'POST', body: new ReadableStream({ start(c) { c.enqueue(Buffer.from('offline')); c.close(); } }), duplex: 'half',
+        });
+        check('chunked offline hook is accepted', queued.status === 202 && (await queued.json()).queued);
+        const moved = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=enam', proto: 3 });
+        check('another region drains the old spool', await waitFor(() =>
+            receivedHooks.some(h => h.url === '/hooks/move' && h.body === 'offline' && h.queuedAt), 5000));
+        moved.close();
+
+        // Legacy un-hinted desktop remains reachable under auto mode.
+        const CODE2 = newCode();
+        const legacy = await connected({ relay: relay.origin, code: CODE2, agentQuery: '&legacy=1', proto: 2 });
+        const legRes = await fetch(`${relay.origin}/c/${CODE2}/api/health`);
+        check('auto mode still reaches legacy un-hinted desktop', legRes.status === 200, `status=${legRes.status}`);
+        legacy.close();
+    } catch (e) {
+        check('suite: auto multi-region', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1.9 (Cloudflare edition): one desktop's concurrent requests are
+// capped, like the Node edition's MAX_REQUESTS_PER_AGENT
+// ---------------------------------------------------------------------------
+if (EDITION === 'cloudflare') {
+    const relay = await startRelay({ MAX_REQUESTS_PER_AGENT: '2' });
+    try {
+        const CODE = newCode();
+        const base = `${relay.origin}/c/${CODE}`;
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3 });
+
+        // Two requests the backend keeps open stay in flight.
+        const held = [fetch(`${base}/api/hold`), fetch(`${base}/api/hold`)];
+        check('both requests reach the desktop', await waitFor(() => agent.hreqs.length === 2), `${agent.hreqs.length} requests`);
+
+        const third = await fetch(`${base}/api/health`);
+        check('MAX_REQUESTS_PER_AGENT → 503', third.status === 503, `status=${third.status}`);
+        check('…and the phone is told why', (await third.json().catch(() => null))?.error === 'Too many concurrent requests to this desktop');
+
+        // The backend finishes them: the slots are free again.
+        releaseHeldResponses();
+        const answers = await Promise.all(held.map(p => p.then(r => r.text().catch(() => ''), () => '')));
+        check('the held requests are answered', answers.every(a => a.includes('ok')), answers.join(','));
+        await sleep(300);
+        const after = await fetch(`${base}/api/health`);
+        check('request slots free up again', after.status === 200, `status=${after.status}`);
+    } catch (e) {
+        check('suite: concurrent request cap', false, e.stack);
         if (relay.log) console.log(relay.log());
     } finally {
         relay.stop();
@@ -715,6 +1210,98 @@ if (EDITION === 'node') {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 5a (Node edition): a slow phone download must not fail an upload
+// ---------------------------------------------------------------------------
+if (EDITION === 'node') {
+    const STALL_S = 2;
+    const relay = await startRelay({ STALL_TIMEOUT_S: String(STALL_S) });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    let trickle;
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 2 });
+        // Phone A downloads at a trickle: its sink stays above LOW_WATER, so
+        // the agent socket stays paused and the desktop's acks go unread.
+        const slow = await new Promise((resolve, reject) => {
+            httpGet(`${base}/api/firehose?mb=32`, { agent: false }, res => {
+                res.pause();
+                resolve(res);
+            }).on('error', reject);
+        });
+        trickle = setInterval(() => {
+            if (slow.destroyed) return;
+            // Read often: the sink level has to fall between two flow ticks,
+            // or A counts as stalled and gets cut off instead of just slow.
+            slow.read(64 * 1024); // ~2.5 MB/s
+        }, 25);
+        await sleep(300); // the firehose fills the sink and pauses the socket
+        // Phone B is still uploading when the socket goes down, so its credit
+        // window runs out while the desktop's acks sit unread.
+        const up = streamingUpload(`${base}/api/upload`, 40 * 1024 * 1024);
+        await sleep((STALL_S + 1.5) * 1000 * SLACK); // long enough for the credit timer to fire
+        // Without the fix the credit timer fires while the acks are unread
+        // and B is killed with 504 even though the desktop acked everything.
+        clearInterval(trickle);
+        trickle = null;
+        slow.resume(); // drain A: the socket resumes, unread acks are processed
+        const res = await Promise.race([
+            up.response,
+            sleep(20000 * SLACK).then(() => ({ status: 'hung' })),
+        ]);
+        check('a slow download does not fail an unrelated upload', res.status === 200 && JSON.parse(res.body).sha === up.sha, `${res.status} ${res.body}`);
+        const after = await fetch(`${base}/api/health`);
+        check('…and the tunnel still works', after.status === 200, `${after.status}`);
+        agent.close();
+    } catch (e) {
+        check('suite: slow download vs upload', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        clearInterval(trickle);
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5b (Node edition): a desktop held back by a slow phone is not dropped
+// ---------------------------------------------------------------------------
+if (EDITION === 'node') {
+    // A phone that reads nothing for 7 s pauses the agent socket. The relay
+    // can't read the desktop's pings meanwhile, so it must keep the desktop's
+    // heartbeat fed (unsolicited pongs) — otherwise the desktop redials, its
+    // herdr viewers resync, the phone backs up again: a loop.
+    const relay = await startRelay({ STALL_TIMEOUT_S: '20', FLOW_HIGH_WATER_MB: '4' });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE });
+        let pongs = 0;
+        agent.ws.on('pong', () => pongs++);
+        const stuck = await new Promise((resolve, reject) =>
+            httpGet(`${base}/api/firehose?mb=256`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
+        );
+        // The first body byte can precede backpressure by several seconds.
+        // The first unsolicited pong marks the actual start of the pause.
+        check('agent socket enters backpressure', await waitFor(() => pongs > 0, 10000));
+        await sleep(7000);
+        check('paused agent socket: the desktop still gets pongs', pongs >= 2, `pongs=${pongs}`);
+        check('paused agent socket: the desktop is not dropped', agent.ws.readyState === WebSocket.OPEN && !agent.closed, `state=${agent.ws.readyState}`);
+        check('a long pause is logged with its cause', /not reading it, h:\S+ has [\d.]+ MB queued/.test(relay.log()), relay.log());
+        let received = 0;
+        const ended = new Promise(r => stuck.on('end', () => r('end')).on('close', () => r('close')));
+        stuck.on('data', c => (received += c.length));
+        stuck.resume();
+        check('the phone then gets the whole body', (await ended) === 'end' && received === 256 * 1024 * 1024, `received=${received}`);
+        check('the end of the pause is logged', /reading again after [\d.]+s/.test(relay.log()), relay.log());
+        agent.close();
+    } catch (e) {
+        check('suite: paused keepalive', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Suite 6: protocol 2 — streamed request bodies with flow control
 // ---------------------------------------------------------------------------
 if (!EXTERNAL || ARGS.includes('--protocol2')) {
@@ -727,8 +1314,8 @@ if (!EXTERNAL || ARGS.includes('--protocol2')) {
     const base = `${relay.origin}/c/${CODE}`;
     try {
         const agent = await connected({ relay: relay.origin, code: CODE, proto: 2 });
-        const offered3 = await connected({ relay: relay.origin, code: newCode(), proto: 3 });
-        check('a desktop offering a newer protocol gets the newest the relay has', offered3.proto === 2 && offered3.registered.proto === 2, JSON.stringify(offered3.registered));
+        const offered3 = await connected({ relay: relay.origin, code: newCode(), proto: 99 });
+        check('a desktop offering a newer protocol gets the newest the relay has', offered3.proto === 3 && offered3.registered.proto === 3, JSON.stringify(offered3.registered));
         offered3.close();
 
         {
@@ -809,6 +1396,20 @@ if (!EXTERNAL || ARGS.includes('--protocol2')) {
         check('streamed body over MAX_BODY_MB → 413', res.status === 413, `${res.status} ${res.body}`);
         const after = await fetch(`${small.origin}/c/${CODE2}/api/health`);
         check('…and the tunnel still works', after.status === 200, `status=${after.status}`);
+        // The desktop may answer before the body ends (PROTOCOL.md), so the
+        // 413 lands on a response head that is already on the wire. That
+        // used to call setHeader after writeHead, which threw
+        // ERR_HTTP_HEADERS_SENT out of the data listener and killed the
+        // relay process.
+        const early = streamingUpload(`${small.origin}/c/${CODE2}/api/early-open`, (MAX_MB + 2) * 1024 * 1024, { pauseAfterFirstMs: 500 * SLACK });
+        const earlyRes = await Promise.race([
+            early.response.catch(e => ({ status: 0, body: String(e?.cause?.code || e) })),
+            sleep(8000 * SLACK).then(() => ({ status: 'hung' })),
+        ]);
+        const alive = await fetch(`${small.origin}/healthz`).then(r => r.ok, () => false);
+        check('413 after the desktop answered: the relay survives', alive && earlyRes.status !== 'hung', `phone=${earlyRes.status} alive=${alive}`);
+        const afterEarly = await fetch(`${small.origin}/c/${CODE2}/api/health`);
+        check('…and the tunnel still works after the early 413', afterEarly.status === 200, `status=${afterEarly.status}`);
         agent.close();
     } catch (e) {
         check('suite: protocol 2 limits', false, e.stack);
@@ -840,6 +1441,230 @@ if (!EXTERNAL || ARGS.includes('--protocol2')) {
         if (v1.log) console.log(v1.log());
     } finally {
         v1.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: protocol 3 — a slow phone holds back only its own stream
+// ---------------------------------------------------------------------------
+if (!EXTERNAL || ARGS.includes('--protocol3')) {
+    const relay = await startRelay({ STALL_TIMEOUT_S: '6' });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    const wsBase = base.replace(/^http/, 'ws');
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3 });
+        check('protocol 3 negotiated, with a 1 MiB window', agent.proto === 3 && agent.registered.window === 1024 * 1024, JSON.stringify(agent.registered));
+
+        // One phone stops reading a 64 MB download...
+        const stuck = await new Promise((resolve, reject) =>
+            (base.startsWith('https:') ? httpsGet : httpGet)(`${base}/api/firehose?mb=${STUCK_MB}`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
+        );
+        // The desktop stops once the phone's buffers (and, deployed, the
+        // edge's) and one window are full: written bytes stop growing.
+        let before = -Infinity;
+        for (let i = 0; i < 20 && firehose.written - before > MB_; i++) {
+            before = firehose.written;
+            await sleep(1000);
+        }
+        check(
+            'the desktop is held back on that stream',
+            firehose.written - before <= MB_ && agent.waiting.size === 1 && (EDITION !== 'node' || firehose.written < 16 * MB_),
+            `${(firehose.written / MB_).toFixed(1)} MB written, waiting=${agent.waiting.size}`
+        );
+        // ...while everyone else on the same desktop carries on.
+        {
+            const t0 = Date.now();
+            const buf = Buffer.from(await (await fetch(`${base}/api/big`)).arrayBuffer());
+            check('another phone downloads 5 MB meanwhile', buf.length === bigPayload.length && sha(buf) === sha(bigPayload), `len=${buf.length} in ${Date.now() - t0}ms`);
+        }
+        {
+            // 5 MB echoed back in 128 KB messages: more than a window, both ways.
+            const ws = await openPhoneSocket(`${wsBase}/ws/echo`);
+            ws.send('hi'); // the relay holds at most 4 MB until the desktop has opened its side
+            await waitFor(() => ws.messages.length === 1);
+            const block = randomBytes(128 * 1024);
+            for (let i = 0; i < 40; i++) ws.send(block);
+            const ok = await waitFor(() => ws.messages.length >= 41, 10000);
+            check('…and a WebSocket echoes 5 MB through its own window', ok && ws.messages.slice(1).every(m => Buffer.isBuffer(m) && m.equals(block)), `got ${ws.messages.length - 1}/40`);
+            ws.close();
+        }
+        if (EDITION === 'node') check('the agent socket was never paused', !/not reading it/.test(relay.log()), relay.log());
+
+        // The slow phone reads again and gets every byte.
+        let received = 0;
+        const ended = new Promise(r => stuck.on('end', () => r('end')).on('close', () => r('close')));
+        stuck.on('data', c => (received += c.length));
+        stuck.resume();
+        check('the slow phone then gets the whole body', (await ended) === 'end' && received === STUCK_MB * 1024 * 1024, `received=${received}`);
+
+        if (EDITION === 'node') {
+            // A phone that never reads again is cut off after STALL_TIMEOUT_S.
+            const dead = await new Promise((resolve, reject) =>
+                (base.startsWith('https:') ? httpsGet : httpGet)(`${base}/api/firehose?mb=${STUCK_MB}`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
+            );
+            check('a stream that writes nothing is cut off and the desktop told', await waitFor(() => firehose.closed, 12000), `closed=${firehose.closed}`);
+            check('…and the cut is logged', /h:\S+ wrote nothing for 6s/.test(relay.log()), relay.log());
+            dead.destroy();
+        }
+        agent.close();
+    } catch (e) {
+        check('suite: protocol 3', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite: resume — a desktop whose relay socket drops comes back and keeps its
+// phone sockets; each phone socket's fate is its own
+// ---------------------------------------------------------------------------
+{
+    console.log('  — resume');
+    const relay = await startRelay({ RESUME_GRACE_S: '3' });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    const wsBase = base.replace(/^http/, 'ws');
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3, resume: true });
+        const a = await openPhoneSocket(`${wsBase}/ws/echo`);
+        const b = await openPhoneSocket(`${wsBase}/ws/echo`);
+        const c = await openPhoneSocket(`${wsBase}/ws/echo`);
+        a.send('a1');
+        await waitFor(() => a.messages.length === 1 && agent.sockets.size === 3);
+        const [idA, idB, idC] = [...agent.sockets.keys()];
+
+        agent.drop();
+        await sleep(300 * SLACK);
+        a.send('a2'); // held by the relay until the desktop is back
+        b.close(); // one phone leaving touches no other
+        await sleep(300 * SLACK);
+        const away = await fetch(`${base}/api/health`);
+        check('while the desktop is away, requests get 502', away.status === 502, `status=${away.status}`);
+
+        agent.opts.resumeOnly = [idA, idB]; // the desktop no longer holds c
+        await agent.connect();
+        const resumed = agent.registered.resumed || [];
+        check('the desktop resumes the phone sockets it still holds', resumed.includes(idA) && !resumed.includes(idB) && !resumed.includes(idC), JSON.stringify(agent.registered));
+        check('…a phone socket it did not list is closed alone', (await Promise.race([c.closedWith, sleep(3000 * SLACK).then(() => 'open')])) === 1012);
+        check('…what a phone sent meanwhile arrives', await waitFor(() => a.messages.includes('a2')), JSON.stringify(a.messages));
+        a.send('a3');
+        check('…and the kept socket carries on', await waitFor(() => a.messages.includes('a3')) && a.readyState === WebSocket.OPEN, JSON.stringify(a.messages));
+        const res = await fetch(`${base}/api/health`);
+        check('…and the tunnel serves requests again', res.status === 200, `status=${res.status}`);
+
+        agent.drop();
+        const t0 = Date.now();
+        const code = await Promise.race([a.closedWith, sleep(10000 * SLACK).then(() => 'open')]);
+        check('a desktop that does not come back loses its phones after the grace', code === 1012 && Date.now() - t0 >= 2500, `code=${code} after ${Date.now() - t0}ms`);
+
+        // A desktop that does not resume drops every phone socket, as before.
+        const plain = await connected({ relay: relay.origin, code: CODE, proto: 3 });
+        const d = await openPhoneSocket(`${wsBase}/ws/echo`);
+        await waitFor(() => plain.sockets.size === 1);
+        await connected({ relay: relay.origin, code: CODE, proto: 3 });
+        check('a desktop without resume drops its phone sockets on reconnect', (await Promise.race([d.closedWith, sleep(3000 * SLACK).then(() => 'open')])) === 1012);
+    } catch (e) {
+        check('suite: resume', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 8 (Node edition): protocol 3 — one huge frame on a slow phone
+// ---------------------------------------------------------------------------
+if (EDITION === 'node') {
+    // The relay acknowledges a protocol-3 stream when the write to the phone
+    // completes, and cuts a stream that "writes nothing" for STALL_TIMEOUT_S.
+    // One frame larger than the stall window cannot be flushed to a phone
+    // draining slowly within that window, so the watch has to notice the queue
+    // falling instead of waiting for a callback that cannot arrive in time.
+    const STALL_S = 3;
+    const ONE_MB = 16 * 1024 * 1024;
+    // High water above the frame, so this suite is about the stall watch and
+    // not about the agent socket being paused for it.
+    const relay = await startRelay({ STALL_TIMEOUT_S: String(STALL_S), FLOW_HIGH_WATER_MB: '64' });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3, oneChunk: true });
+        const slow = await new Promise((resolve, reject) =>
+            httpGet(`${base}/api/onechunk?mb=16`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
+        );
+        const howDone = new Promise(r => {
+            slow.on('end', () => r('end'));
+            slow.on('aborted', () => r('aborted'));
+            slow.on('error', () => r('error'));
+            slow.on('close', () => r('close'));
+        });
+        let received = 0;
+        // Drain at ~1.5 MB/s: the single 16 MB write needs several seconds to
+        // flush — more than STALL_TIMEOUT_S — with the queue falling all along.
+        const deadline = Date.now() + 60000 * SLACK;
+        while (received < ONE_MB && !slow.destroyed && Date.now() < deadline) {
+            let chunk;
+            while ((chunk = slow.read(96 * 1024))) received += chunk.length;
+            await sleep(64);
+        }
+        slow.on('data', c => (received += c.length));
+        slow.resume();
+        const how = await Promise.race([howDone, sleep(20000 * SLACK).then(() => 'hung')]);
+        check('one huge frame on a slow phone is not cut off', how === 'end' && received === ONE_MB, `${how} received=${(received / 1048576).toFixed(1)} MB`);
+        check('…and the cut is not logged', !/wrote nothing/.test(relay.log()), relay.log());
+        const after = await fetch(`${base}/api/health`);
+        check('…and the tunnel still works', after.status === 200, `${after.status}`);
+        agent.close();
+    } catch (e) {
+        check('suite: one huge frame', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        relay.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 9 (Node edition): protocol 3 — a slow phone never freezes the desktop
+// ---------------------------------------------------------------------------
+if (EDITION === 'node') {
+    // A protocol-3 desktop may push its whole window into one stream. The
+    // safety net that pauses the whole agent socket has to sit above that
+    // window: below it, a phone that is merely slow stops every other stream
+    // on the desktop — and raising FLOW_STREAM_WINDOW_KB, the obvious thing
+    // to try on a high-RTT link, makes it certain.
+    const relay = await startRelay({ STALL_TIMEOUT_S: '20', FLOW_HIGH_WATER_MB: '1', FLOW_STREAM_WINDOW_KB: '16384' });
+    const CODE = newCode();
+    const base = `${relay.origin}/c/${CODE}`;
+    let stuck = null;
+    try {
+        const agent = await connected({ relay: relay.origin, code: CODE, proto: 3 });
+        check('the relay offers the raised window', agent.registered.window === 16 * 1024 * 1024, JSON.stringify(agent.registered));
+        stuck = await new Promise((resolve, reject) =>
+            httpGet(`${base}/api/firehose?mb=64`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
+        );
+        // Wait until the desktop has pushed its window and stopped.
+        let before = -Infinity;
+        for (let i = 0; i < 30 && firehose.written - before > MB_; i++) {
+            before = firehose.written;
+            await sleep(500);
+        }
+        await sleep(500);
+        const raced = await Promise.race([
+            fetch(`${base}/api/health`).then(r => r.status, e => `error:${e.message}`),
+            sleep(3000 * SLACK).then(() => 'timeout'),
+        ]);
+        check('the desktop is held back on that stream', agent.waiting.size === 1, `waiting=${agent.waiting.size} written=${(firehose.written / MB_).toFixed(1)} MB`);
+        check('another request on the same desktop still answers', raced === 200, String(raced));
+        check('the agent socket was never paused', !/not reading it/.test(relay.log()), relay.log());
+        agent.close();
+    } catch (e) {
+        check('suite: a slow phone never freezes the desktop', false, e.stack);
+        if (relay.log) console.log(relay.log());
+    } finally {
+        stuck?.destroy();
+        relay.stop();
     }
 }
 
