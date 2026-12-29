@@ -76,6 +76,13 @@ const backend = createServer((req, res) => {
                 event: req.headers['x-github-event'] || '',
                 queuedAt: req.headers['x-suzent-relay-queued-at'] || '',
             });
+            if (req.url === '/hooks/github?seq=1' && req.headers['x-test-large-reply']) {
+                // Larger than a protocol-3 window. The second hook must still
+                // arrive even though the relay discards this response.
+                res.writeHead(202);
+                res.end(Buffer.alloc(2 * MB_));
+                return;
+            }
             res.writeHead(202, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ accepted: true }));
         });
@@ -489,10 +496,12 @@ for (const PROTO of [1, 2, 3]) {
             // code and reason, not a hardcoded 1000.
             const ws = await openPhoneSocket(`${wsBase}/ws/hello`);
             await waitFor(() => ws.messages[0] === 'hello-from-desktop');
-            const before = agent.wcloses.length;
+            // A late wopened on a previous socket can elicit another wclose.
+            const id = [...agent.sockets.keys()].at(-1);
+            const closeForPhone = () => agent.wcloses.find(frame => frame.id === id);
             ws.close(4321, 'phone-gone');
-            const got = await waitFor(() => agent.wcloses.length > before, 3000);
-            const w = agent.wcloses[before];
+            const got = await waitFor(closeForPhone, 3000);
+            const w = closeForPhone();
             check('phone close code and reason reach the desktop', got && w?.code === 4321 && w?.reason === 'phone-gone', JSON.stringify(agent.wcloses));
         }
         {
@@ -661,7 +670,7 @@ for (const PROTO of [1, 2, 3]) {
             check('offline webhook over 64 KiB → 413', bigHook.status === 413, `status=${bigHook.status}`);
             const h1 = await fetch(`${base}/hooks/github?seq=1`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', 'x-github-event': 'release' },
+                headers: { 'content-type': 'application/json', 'x-github-event': 'release', ...(PROTO === 3 ? { 'x-test-large-reply': '1' } : {}) },
                 body: JSON.stringify({ tag: 'v0.16.0' }),
             });
             const h1Body = await h1.json().catch(() => null);
@@ -686,6 +695,12 @@ for (const PROTO of [1, 2, 3]) {
                     receivedHooks[1]?.body === '{"conclusion":"failure"}',
                 JSON.stringify(receivedHooks)
             );
+            // Receiving a request doesn't mean its response has reached the
+            // relay yet. Use an ordered round trip after the last hend.
+            check('replay responses finish', await waitFor(() => agent3.http.size === 0));
+            const replayBarrier = await fetch(`${base}/api/health`);
+            check('relay processed replay responses', replayBarrier.ok);
+            await replayBarrier.text();
             agent3.close();
             await sleep(100);
             const agent4 = await connected({ relay: relay.origin, code: CODE, proto: offer });
@@ -1036,10 +1051,25 @@ if (EDITION === 'cloudflare') {
         check('second agent registers in wnam', us.registered.region === 'wnam', JSON.stringify(us.registered));
         check('cross-region takeover evicts old weur agent with 4000', await waitFor(() => eu.closed?.code === 4000, 5000), JSON.stringify(eu.closed));
         ws.close();
+        // The route cache still points at the old, registered weur DO. It
+        // must not take ownership of a webhook for an online desktop.
+        const hookUrl = `${relay.origin}/c/${CODE}/hooks/move`;
+        const live = await fetch(hookUrl, { method: 'POST', body: 'online' });
+        check('stale region does not spool an online hook', live.status === 202 && !(await live.json()).queued &&
+            receivedHooks.some(h => h.url === '/hooks/move' && h.body === 'online'));
         const afterMove = await fetch(`${relay.origin}/c/${CODE}/api/health`);
         check('phone reaches desktop in new region after eviction', afterMove.status === 200, `status=${afterMove.status}`);
         us.close();
         await sleep(200);
+
+        const queued = await fetch(hookUrl, {
+            method: 'POST', body: new ReadableStream({ start(c) { c.enqueue(Buffer.from('offline')); c.close(); } }), duplex: 'half',
+        });
+        check('chunked offline hook is accepted', queued.status === 202 && (await queued.json()).queued);
+        const moved = await connected({ relay: relay.origin, code: CODE, agentQuery: '&hint=enam', proto: 3 });
+        check('another region drains the old spool', await waitFor(() =>
+            receivedHooks.some(h => h.url === '/hooks/move' && h.body === 'offline' && h.queuedAt), 5000));
+        moved.close();
 
         // Legacy un-hinted desktop remains reachable under auto mode.
         const CODE2 = newCode();
@@ -1249,6 +1279,9 @@ if (EDITION === 'node') {
         const stuck = await new Promise((resolve, reject) =>
             httpGet(`${base}/api/firehose?mb=256`, { agent: false }, res => (res.pause(), resolve(res))).on('error', reject)
         );
+        // The first body byte can precede backpressure by several seconds.
+        // The first unsolicited pong marks the actual start of the pause.
+        check('agent socket enters backpressure', await waitFor(() => pongs > 0, 10000));
         await sleep(7000);
         check('paused agent socket: the desktop still gets pongs', pongs >= 2, `pongs=${pongs}`);
         check('paused agent socket: the desktop is not dropped', agent.ws.readyState === WebSocket.OPEN && !agent.closed, `state=${agent.ws.readyState}`);

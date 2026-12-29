@@ -17,7 +17,7 @@ Your computer dials **out** to the relay and keeps the connection open. The
 phone and webhook callers send their requests to the relay, which passes them
 down that connection: HTTP, streaming (SSE) and WebSockets. Phone traffic is
 end-to-end encrypted between the app and your computer, so the relay only ever
-sees ciphertext. The relay stores nothing on disk.
+sees ciphertext.
 
 Suzent has **no hosted relay**. You deploy this one, so the traffic stays on
 infrastructure you control.
@@ -180,8 +180,10 @@ RELAY_TOKEN_SECRET=… npm run mint-token -- alice 365     # user id, days valid
 - **Webhooks are not end-to-end encrypted.** GitHub and similar services can only
   send plain HTTPS to the relay, so the relay sees webhook payloads. Suzent uses
   a separate channel for webhooks and accepts only `/hooks/` requests on it.
-- **Nothing to steal.** The relay routes by `sha256(channel token)` and never
-  writes tokens or traffic to disk or logs.
+- **Offline webhooks.** The queue contains the request path, selected headers
+  and body, which may include secrets. Node keeps it in memory. Cloudflare
+  persists it in Durable Object storage. Each queue holds up to 100 requests
+  and expires entries older than seven days on enqueue or replay.
 - **Always serve it over HTTPS.** Channel tokens travel in the URL.
 - **Revoking.** Reset the relay channel in Suzent's settings to cut off every
   phone and webhook URL that used it. Revoke a single phone in **Settings →

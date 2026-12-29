@@ -445,6 +445,7 @@ class Agent {
         this.waiting = new Set();
         this.drainArmed = false;
         this.paused = false;
+        this.lastReadResume = 0;
         /** when this pause began, the last unsolicited pong, the sink that caused it, and whether it was logged */
         this.pause = null;
         this.flowTimer = null;
@@ -682,6 +683,7 @@ class Agent {
         }
         if (this.paused && !this.sinks.size) {
             this.paused = false;
+            this.lastReadResume = now;
             this.isAlive = true; // pongs were not read while paused
             if (this.pause.logged) console.log(`[relay] agent ${this.tag}: reading again after ${((now - this.pause.since) / 1000).toFixed(1)}s`);
             this.pause = null;
@@ -809,13 +811,14 @@ class Upload {
 
     armStall() {
         if (!STALL_MS) return;
+        const started = Date.now();
         this.stallTimer = setTimeout(() => {
             // The relay may be the reason no ack arrives: a paused agent
             // socket (a slow phone download) leaves the desktop's hack
             // frames unread, so credit cannot refill through it. Look again
             // after another window instead of blaming the desktop — but not
             // forever, a request may not wait on a paused socket for good.
-            if (this.deferrals < MAX_DEFERRALS && this.deferred?.()) {
+            if (this.deferrals < MAX_DEFERRALS && this.deferred?.(started)) {
                 this.deferrals++;
                 return this.armStall();
             }
@@ -828,6 +831,7 @@ class Upload {
         this.credit = Math.min(BODY_WINDOW, this.credit + n);
         if (this.credit > 0 && this.holds.has('credit')) {
             clearTimeout(this.stallTimer);
+            this.deferrals = 0;
             this.release('credit');
         }
     }
@@ -1160,7 +1164,11 @@ function streamRequest(agent, req, res, path) {
         return;
     }
 
-    const upload = new Upload(req, () => fail(504, 'Desktop stopped reading the request body'), () => agent.paused);
+    // A pause can end just before the stall timer fires, before queued
+    // acknowledgements have reached the frame reader. Count a full readable
+    // window before blaming the desktop.
+    const upload = new Upload(req, () => fail(504, 'Desktop stopped reading the request body'),
+        started => agent.paused || agent.lastReadResume >= started);
     const idBytes = encodeId(id);
     entry.upload = upload;
     let size = 0;
@@ -1370,7 +1378,7 @@ function handleAgent(ws) {
                     agent.sendRaw(formatHcancel(frame.id));
                     return;
                 }
-                clearTimeout(entry.timer);
+                if (!entry.spooled) clearTimeout(entry.timer);
                 entry.headSent = true;
                 if (entry.spooled) {
                     entry.status = frame.status || 200;
@@ -1593,6 +1601,9 @@ async function drainWebhookSpoolNode(agent) {
         }
     } finally {
         drainingChannels.delete(tokenHash);
+        // Replacement can register while the previous replay is unwinding.
+        const current = agents.get(tokenHash);
+        if (current && current !== agent && !current.away) void drainWebhookSpoolNode(current);
     }
 }
 
@@ -1649,7 +1660,12 @@ function onBinaryFrame(agent, data) {
 
 function writeResponseBody(agent, id, bytes) {
     const entry = agent.http.get(id);
-    if (!entry || entry.spooled) return;
+    if (!entry) return;
+    if (entry.spooled) {
+        // A discarded replay response still consumes desktop send credit.
+        agent.acks?.add(id, bytes.length);
+        return;
+    }
     entry.sent += bytes.length; // what the head promised, versus this (see hend)
     const { res } = entry;
     let sink = entry.sink;

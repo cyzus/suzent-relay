@@ -1,7 +1,7 @@
 # Wire protocol
 
 Both editions speak exactly this protocol. It is all the relay knows; anything
-above it (Alma's API, end-to-end encryption) rides inside it opaquely.
+above it (Suzent's API, end-to-end encryption) rides inside it opaquely.
 
 ```
 desktop (agent)  ──WSS /agent?th=<tokenHash>──▶  relay  ◀── HTTPS/WSS /c/<token>/… ── phone (client)
@@ -9,15 +9,11 @@ desktop (agent)  ──WSS /agent?th=<tokenHash>──▶  relay  ◀── HTTP
 
 ## Addressing
 
-- The desktop holds a 256-bit random **connect code**, generated locally.
-- With end-to-end encryption on (the default), the phone addresses the desktop
-  by a **routing token**, a one-way derivation of the code. With E2E off,
-  the token is the code itself.
-- With E2E on, the desktop serves **only** `wopen` for `/__alma_e2e__`. It
-  answers any plaintext `hreq` with `403` and any other `wopen` with `werr`,
-  because only the relay itself could have sent them (Alma ≥ 0.4.329).
+- Suzent uses separate random channel tokens for phone, peer and webhook traffic.
+  Phone and peer channels accept WebSocket upgrades at `/__suzent_e2e__`
+  and reject plaintext HTTP. Webhooks use a separate HTTP channel.
 - The desktop registers with `tokenHash = sha256_hex(token)`. The relay keeps
-  only that hash, in memory, and finds the desktop for `/c/<token>/…` by
+  that hash as its routing key and finds the desktop for `/c/<token>/…` by
   hashing the token from the URL. Tokens are `[A-Za-z0-9_-]{16,128}`.
 - `?th=<tokenHash>` on the agent URL lets path-routed relays (the Cloudflare
   edition) pick the tunnel before the register frame arrives.
@@ -174,35 +170,26 @@ one, never all at once.
   count to zero.
 - Messages in flight when the agent socket dropped may be lost both ways (and
   a Cloudflare Durable Object evicted meanwhile forgets the queue). The relay
-  cannot tell; the layer above must. Alma's end-to-end encryption numbers
-  every message and drops a bridged socket that misses one.
+  cannot tell. Suzent closes a session when a missing encrypted frame
+  causes the next message to fail authentication.
 
 ## End-to-end sessions
 
-The relay parses none of what follows: the handshake and the sealed frames of
-an `alma-relay-e2e/v1` session ride inside a bridged WebSocket as opaque
-bytes. The rules below are for whoever implements the receiving end — they
-live here because the wire alone does not enforce them. The relay is the
-party E2E protects against, so a compromised one can replay, reorder or drop
-frames of an established session; nothing reaches past it into the next
-session, because every handshake derives fresh keys (#2).
+The bridged socket carries opaque Suzent handshake and encrypted messages.
+The desktop negotiates protocol 3 with the relay independently of the inner
+protocol 2 frames used by phones and peers. Resume preserves the existing
+session and its ordered counters. Only the outer flow-control credit resets.
+See [Suzent's protocol](https://github.com/cyzus/suzent/blob/main/docs/08-developing/protocols/relay.md).
 
-- Each direction has its own 64-bit frame counter, starting at 0. The sender
-  builds the AES-GCM IV for frame `n` as `4 zero bytes || n` (big-endian) and
-  prepends it to the ciphertext.
-- The receiver keeps a replay window per direction (the highest counter
-  accepted and which of the ones just below it it has seen). A frame whose
-  counter it has already accepted, or that is older than the window, is
-  dropped unread: its contents are never acted on, so a replayed `hreq`,
-  `wopen` or `wmsg` dies at the session layer and those ids need no separate
-  replay guard.
-- A gap is not an error. Frames in flight when an agent socket drops are lost
-  (see Resume), and a desktop that sealed two frames concurrently may have
-  sent them out of order; the layer above must already cope with a missing
-  frame.
-- Dropping such a frame does not end the session, so a replay costs the
-  relay nothing it can use.
+## Offline webhooks
 
+An offline, previously registered channel accepts `POST /hooks/*` up to
+64 KiB with `202` and `queued: true`. Unknown channels return `502`.
+In Cloudflare auto mode the relay looks for a live desktop before sending
+the body, including for chunked requests. When the desktop changes regions,
+the previous queues can replay through the new region. Each queue processes
+its own rows in order. A missing reply, 429 or 5xx leaves the item for retry.
+Receivers should deduplicate deliveries if the response gets lost.
 
 ## HTTP endpoints
 

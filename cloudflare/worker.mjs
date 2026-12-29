@@ -485,6 +485,25 @@ async function firstOnlineResponse(env, th, hints, target, init) {
     }
 }
 
+// A POST must only be sent once. An offline DO that used to host the agent
+// can answer 202, so probing only after forwarding the body is too late.
+async function routeWebhook(env, th, target, request, primary, fallbacks) {
+    const probe = async hint => {
+        const res = await tunnelWithHint(env, th, hint).fetch(
+            new Request('https://tunnel/', { headers: { 'x-alma-tunnel-role': 'hook-probe' } })
+        );
+        return { hint, status: res.status };
+    };
+    const first = await probe(primary);
+    const candidates = first.status === 200 ? [first] : [first, ...(await Promise.all(fallbacks.map(probe)))];
+    const online = candidates.find(c => c.status === 200);
+    // Stable choice across PoPs for offline requests, independent of route caches.
+    const known = candidates.filter(c => c.status === 204).sort((a, b) => a.hint.localeCompare(b.hint));
+    const destination = online ?? known[0];
+    if (!destination) return offline();
+    return tunnelWithHint(env, th, destination.hint).fetch(clientRequest(target, request));
+}
+
 async function routeAutoClient(env, ctx, origin, request, th, target) {
     const cached = await routeCacheLookup(origin, th);
     const local = selectLocationHint(request.cf, defaultLocationHint(env));
@@ -494,6 +513,10 @@ async function routeAutoClient(env, ctx, origin, request, th, target) {
         if (h !== primary) fallbacks.push(h);
     }
     if (legacyFallbackEnabled(env) && primary !== '') fallbacks.push('');
+
+    if (isWebhookRequest(request.method, new URL(target).pathname)) {
+        return routeWebhook(env, th, target, request, primary, fallbacks);
+    }
 
     const length = Number(request.headers.get('content-length'));
     if (request.body && !(length > 0 && length <= SMALL_BODY)) {
@@ -893,7 +916,21 @@ export class TunnelDO extends DurableObject {
         const role = request.headers.get('x-alma-tunnel-role');
         if (role === 'agent') return this.acceptAgent();
         if (role === 'probe') return this.agentInfo() ? new Response(null, { status: 204 }) : offline();
-        if (role === 'evict') return this.handleEvict(Number(request.headers.get('x-alma-evict-at') || 0));
+        if (role === 'hook-probe') {
+            return new Response(null, { status: this.agentInfo() ? 200 : this.isChannelRegistered() ? 204 : 404 });
+        }
+        if (role === 'replay') {
+            const row = await request.json();
+            if (!this.agentInfo()) return offline();
+            const status = await this.replaySpooledRow(row);
+            return json(200, { status });
+        }
+        if (role === 'evict') {
+            const response = this.handleEvict(Number(request.headers.get('x-alma-evict-at') || 0));
+            // A fresh registration also wakes queues left behind in other regions.
+            this.ctx.waitUntil(this.drainWebhookSpool());
+            return response;
+        }
         if (role === 'pair') return this.pairSlot(request);
         if (role === 'roster') return this.rosterBox(request);
         if (role === 'client') {
@@ -1078,20 +1115,48 @@ export class TunnelDO extends DurableObject {
             bodyB64,
             now
         );
+        // Registration can race the body read or happen in a sibling region.
+        this.ctx.waitUntil(this.drainWebhookSpool());
         return json(202, { accepted: true, queued: true });
     }
 
     async drainWebhookSpool() {
-        if (this._drainingSpool || !this.isChannelRegistered()) return;
+        if (!this.isChannelRegistered()) return;
+        if (this._drainingSpool) {
+            this._drainAgain = true;
+            return;
+        }
         this._drainingSpool = true;
         try {
             const sql = this.ctx.storage.sql;
             sql.exec('DELETE FROM webhook_spool WHERE seq > 0 AND created_at < ?', Date.now() - WEBHOOK_SPOOL_TTL_MS);
-            while (this.agentSocket()) {
+            let remote;
+            while (true) {
                 const rows = [...sql.exec('SELECT seq, method, path, headers, body, created_at FROM webhook_spool WHERE seq > 0 ORDER BY seq ASC LIMIT 1')];
                 if (rows.length === 0) break;
                 const row = rows[0];
-                const status = await this.replaySpooledRow(row);
+                let status;
+                if (this.agentSocket()) {
+                    status = await this.replaySpooledRow(row);
+                } else {
+                    if (!isAutoLocation(this.env)) break;
+                    if (!remote) {
+                        const name = this.ctx.id.name;
+                        const th = name.split(':').pop();
+                        const hints = [...AUTO_LOCATION_HINTS];
+                        if (legacyFallbackEnabled(this.env)) hints.push('');
+                        const siblings = hints.filter(h => (h ? h + ':' + th : th) !== name);
+                        const hint = await firstOnlineHint(this.env, th, siblings);
+                        if (hint === null) break;
+                        remote = tunnelWithHint(this.env, th, hint);
+                    }
+                    // Replay directly, never through the public queueing path.
+                    const response = await remote.fetch(new Request('https://tunnel/', {
+                        method: 'POST', headers: { 'x-alma-tunnel-role': 'replay' }, body: JSON.stringify(row),
+                    }));
+                    if (!response.ok) break;
+                    ({ status } = await response.json());
+                }
                 if (status !== null && status < 500 && status !== 429) {
                     sql.exec('DELETE FROM webhook_spool WHERE seq = ?', row.seq);
                 } else {
@@ -1100,6 +1165,10 @@ export class TunnelDO extends DurableObject {
             }
         } finally {
             this._drainingSpool = false;
+            if (this._drainAgain) {
+                this._drainAgain = false;
+                this.ctx.waitUntil(this.drainWebhookSpool());
+            }
         }
     }
 
@@ -1121,11 +1190,15 @@ export class TunnelDO extends DurableObject {
                 resolve(status);
             };
             const entry = {
-                enqueue: () => {},
+                spooled: true,
+                enqueue: bytes => {
+                    if (this.agentProto() >= 3) this.acks.add(id, bytes.byteLength);
+                },
                 close: () => finish(entry.status ?? 200),
                 fail: () => finish(null),
                 headResolve: res => {
                     if (res.error) return finish(null);
+                    entry.headersSent = true;
                     entry.status = res.status || 200;
                     if (entry.status === 204 || entry.status === 304) finish(entry.status);
                 },
@@ -1610,7 +1683,7 @@ export class TunnelDO extends DurableObject {
             this.ctx.waitUntil(this.evictOtherRegions(myHash, myHint, registeredAt));
         }
         if (account) console.log(`[relay] agent registered for account ${account}${myHint ? ` (${myHint})` : ''}`);
-        void this.drainWebhookSpool();
+        this.ctx.waitUntil(this.drainWebhookSpool());
     }
 
     // Synchronous on the hot data path (zero Promise allocation per frame);
@@ -1701,7 +1774,7 @@ export class TunnelDO extends DurableObject {
                     this.sendRawToAgent(formatHcancel(frame.id));
                     return;
                 }
-                clearTimeout(entry.timer);
+                if (!entry.spooled) clearTimeout(entry.timer);
                 // What the desktop's head promises: hend compares against it,
                 // so a response that under-delivers its content-length is
                 // logged instead of silently truncating the phone's stream.
